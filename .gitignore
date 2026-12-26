@@ -1,0 +1,40 @@
+# ===== 密钥与环境变量（绝对禁止提交） =====
+.env
+.env.*
+!.env.example
+
+# ===== 个人数据、聊天记录、录屏与知识库索引（绝对禁止提交） =====
+data/*
+!data/*/
+data/*/*
+!data/**/.gitkeep
+
+# ===== 本地模型与虚拟环境 =====
+.venv/
+venv/
+env/
+models/
+
+# ===== Python / IDE / 系统临时文件 =====
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+*.log
+*.tmp
+*.bak
+*.local.yaml
+*.db
+*.sqlite
+*.sqlite3
+*.lance
+*.mp4
+*.webm
+*.wav
+*.mp3
+*.m4a
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+Desktop.ini

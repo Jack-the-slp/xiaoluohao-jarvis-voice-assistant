@@ -1,0 +1,62 @@
+app:
+  name: "Jarvis AI Personal Assistant"
+  version: "2.0.18"
+  timezone: "Asia/Shanghai"
+  privacy_mode: "hybrid"        # hybrid | offline
+  redact_pii_before_cloud: true
+
+hardware:
+  device: "cuda"                # 有 NVIDIA GPU 自动用 cuda，无 GPU 自动回退到 cpu
+  max_vram_gb: 6.5
+
+models:
+  voice:
+    primary: "gemini-live-1"
+    alternative: "gemini-4-live"
+    experimental_duplex: "gemini-live-duplex-1"
+  reasoning:
+    default: "gemini-helium"
+    cached_fast: "gemini-4-neon"
+    default_thinking_level: "medium"
+    deep_complex: "gemini-4-carbon"
+    offline_fallback: "gemma4:e4b"
+  transcribe:
+    model: "gemini-transcribe-1"
+    max_speakers: 8
+  embedding:
+    model_id: "google/embeddinggemma-2"
+    dtype: "bfloat16"           # 严禁 float16，防止静默 NaN
+    truncate_dim: 256           # MRL 截断 256 维，省 3 倍存储
+    text_only: true             # 仅加载 270M 纯文本编码器（~0.7GB 显存）
+    batch_size: 32
+  reranker:
+    model_id: "BAAI/bge-reranker-v2.5-gemma2-lightweight"
+    load_in_4bit: true          # Q4 量化（~2.2GB 显存）
+    top_n_candidates: 30
+    top_k_final: 8
+
+tiering:
+  hot_days: 2                   # 近 2 天热数据直进上下文预热
+  warm_days: 30                 # 2-30 天温数据短路径召回
+  hot_max_chars: 70000          # 热上下文上限约 7 万字
+
+chunking:
+  dedup_window_minutes: 5
+  precise:
+    min_chars: 200
+    max_chars: 500
+    overlap_chars: 50
+  compact:
+    min_chars: 1000
+    max_chars: 1400
+    overlap_chars: 100
+
+paths:
+  raw_readonly_dir: "data/raw_readonly"
+  hot_context_file: "data/hot_context/hot_context_latest.txt"
+  fts_db_path: "data/index/jarvis_fts.db"
+  lancedb_dir: "data/index/lancedb"
+  logs_dir: "data/logs"
+
+observability:
+  slow_query_threshold_sec: 15.0

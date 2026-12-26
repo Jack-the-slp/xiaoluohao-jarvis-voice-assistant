@@ -1,0 +1,100 @@
+# 9 个异构数据源的只读权限白名单、数据截止时间与切分档位
+sources:
+  wechat:
+    display_name: "微信（私聊与公众号收藏）"
+    enabled: true
+    read_only: true
+    relative_dir: "wechat"
+    chunk_profile: "precise"
+    cutoff_time: "2020-01-01T00:00:00+08:00"
+    allowed_subpaths: ["*"]
+
+  qa_group:
+    display_name: "答疑群（企业微信/飞书/钉钉群聊）"
+    enabled: true
+    read_only: true
+    relative_dir: "qa_group"
+    chunk_profile: "precise"
+    cutoff_time: "2022-01-01T00:00:00+08:00"
+    allowed_subpaths: ["*"]
+
+  transcripts:
+    display_name: "录音转写（会议/通话/口述笔记）"
+    enabled: true
+    read_only: true
+    relative_dir: "transcripts"
+    chunk_profile: "precise"
+    cutoff_time: "2022-01-01T00:00:00+08:00"
+    allowed_subpaths: ["*"]
+
+  short_video_subs:
+    display_name: "短视频字幕"
+    enabled: true
+    read_only: true
+    relative_dir: "short_video_subs"
+    chunk_profile: "precise"
+    cutoff_time: "2023-01-01T00:00:00+08:00"
+    allowed_subpaths: ["*"]
+
+  ai_chats:
+    display_name: "AI 对话历史"
+    enabled: true
+    read_only: true
+    relative_dir: "ai_chats"
+    chunk_profile: "precise"
+    cutoff_time: "2023-01-01T00:00:00+08:00"
+    allowed_subpaths: ["*"]
+
+  browser_history:
+    display_name: "浏览记录与书签"
+    enabled: true
+    read_only: true
+    relative_dir: "browser_history"
+    chunk_profile: "precise"
+    cutoff_time: "2024-01-01T00:00:00+08:00"
+    allowed_subpaths: ["*"]
+
+  douyin_favorites:
+    display_name: "抖音收藏"
+    enabled: true
+    read_only: true
+    relative_dir: "douyin_favorites"
+    chunk_profile: "precise"
+    cutoff_time: "2023-01-01T00:00:00+08:00"
+    allowed_subpaths: ["*"]
+
+  articles:
+    display_name: "推文（微博/公众号长文）"
+    enabled: true
+    read_only: true
+    relative_dir: "articles"
+    chunk_profile: "compact"
+    cutoff_time: "2020-01-01T00:00:00+08:00"
+    allowed_subpaths: ["*"]
+
+  x_interactions:
+    display_name: "X（Twitter）互动"
+    enabled: true
+    read_only: true
+    relative_dir: "x_interactions"
+    chunk_profile: "precise"
+    cutoff_time: "2022-01-01T00:00:00+08:00"
+    allowed_subpaths: ["*"]
+
+  books:
+    display_name: "专业书籍（PDF 教材/专著）"
+    enabled: true
+    read_only: true
+    relative_dir: "books"
+    chunk_profile: "compact"
+    cutoff_time: "1990-01-01T00:00:00+08:00"
+    allowed_subpaths: ["*"]
+
+  obsidian:
+    display_name: "Obsidian 笔记（个人成长与图书馆）"
+    enabled: true
+    read_only: true
+    relative_dir: "obsidian"
+    chunk_profile: "compact"
+    cutoff_time: "2020-01-01T00:00:00+08:00"
+    allowed_subpaths: ["*"]

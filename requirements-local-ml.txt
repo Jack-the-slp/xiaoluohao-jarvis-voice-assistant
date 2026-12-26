@@ -1,0 +1,10 @@
+# 可选：GPU 深度语义检索与重排模型（EmbeddingGemma 2 + BGE-Reranker-v2.5）
+# 建议具备 NVIDIA GPU（>=6GB 显存）的用户按需安装：
+#   1) 先安装对应 CUDA 版本的 PyTorch（示例）：
+#      .\.venv\Scripts\python.exe -m pip install torch --index-url https://download.pytorch.org/whl/cu124
+#   2) 再安装本文件依赖：
+#      .\.venv\Scripts\python.exe -m pip install -r requirements-local-ml.txt
+transformers>=4.46.0
+sentence-transformers>=3.3.0
+accelerate>=1.0.0
+bitsandbytes>=0.44.0
