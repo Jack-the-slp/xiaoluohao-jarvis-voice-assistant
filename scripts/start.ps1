@@ -13,6 +13,10 @@ if (-not (Test-Path $VenvPy)) {
     exit 1
 }
 
+$ExpectedVersion = $null
+$versionLine = Select-String -LiteralPath (Join-Path $ProjectRoot 'config\settings.yaml') -Pattern '^\s*version:\s*["'']?(\d+\.\d+\.\d+)\b' | Select-Object -First 1
+if ($versionLine) { $ExpectedVersion = $versionLine.Matches[0].Groups[1].Value }
+
 function Get-JarvisServiceState {
     param([string]$BaseUrl)
     $base = $BaseUrl.TrimEnd('/')
@@ -22,7 +26,10 @@ function Get-JarvisServiceState {
         $bound = $listeners | Where-Object { $_.Port -eq $port -and $_.Address.ToString() -in @('127.0.0.1', '0.0.0.0', '::') }
         if (-not $bound) { return 'Stopped' }
         $health = Invoke-RestMethod -UseBasicParsing -Uri "$base/api/health" -TimeoutSec 2 -MaximumRedirection 0 -ErrorAction Stop
-        if ($health.service -eq 'jarvis' -and $health.ok -eq $true) { return 'Ready' }
+        if ($health.service -eq 'jarvis' -and $health.ok -eq $true) {
+            if ($ExpectedVersion -and $health.version -ne $ExpectedVersion) { return 'Legacy' }
+            return 'Ready'
+        }
     } catch {
         # 旧后台没有健康接口。只读静态首页标记，避免调用包含个人数据的状态接口。
         if ($_.Exception.Response -and [int]$_.Exception.Response.StatusCode -eq 404) {
@@ -47,7 +54,7 @@ if ($serviceState -eq 'Stopped') {
     }
 }
 if ($serviceState -eq 'Legacy') {
-    Write-Host "检测到旧版后台，将打开现有服务。结束对话和录屏后请重启后台，使更新生效。" -ForegroundColor Yellow
+    Write-Host "后台版本与本目录不一致，将打开现有服务。结束对话和录屏后请重启后台，使更新生效。" -ForegroundColor Yellow
 } elseif ($serviceState -ne 'Ready') {
     Write-Host "后台尚未就绪，或 8765 端口被其他程序占用。请稍后重试或检查端口。" -ForegroundColor Red
     Read-Host "按回车键退出"

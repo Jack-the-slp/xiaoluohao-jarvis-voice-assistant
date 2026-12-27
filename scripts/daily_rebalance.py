@@ -7,6 +7,8 @@ import sys
 import threading
 from pathlib import Path
 
+import numpy as np
+
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
@@ -70,13 +72,14 @@ def run_rebalance(
 
         embed_cfg = settings["models"]["embedding"]
         active_embedder = embedder
-        if active_embedder is None or (mock_models and not active_embedder.mock_mode):
+        if active_embedder is None or active_embedder.mock_mode != mock_models:
             active_embedder = LocalEmbedder(
                 model_id=embed_cfg["model_id"],
                 truncate_dim=int(embed_cfg["truncate_dim"]),
                 device=settings["hardware"]["device"],
                 text_only=bool(embed_cfg["text_only"]),
                 mock_mode=mock_models,
+                lazy_load=True,
             )
 
         fts = FTSStore(resolve_path(settings["paths"]["fts_db_path"], base_root))
@@ -85,11 +88,21 @@ def run_rebalance(
             dim=int(embed_cfg["truncate_dim"]),
         )
 
-        vectors = active_embedder.encode_documents(
-            [c.text for c in to_index],
-            titles=[c.source_path for c in to_index],
-        )
-        vec.replace_all_chunks(to_index, vectors)
+        profile = active_embedder.vector_profile
+        vectors = np.empty((len(to_index), vec.dim), dtype=np.float32)
+        pending = (list(range(len(to_index))) if mock_models
+                   else vec.reuse_vectors(to_index, profile, vectors))
+        if pending:
+            fresh = active_embedder.encode_documents(
+                [to_index[i].text for i in pending],
+                titles=[to_index[i].source_path for i in pending],
+            )
+            if active_embedder.mock_mode != mock_models or active_embedder.vector_profile != profile:
+                raise RuntimeError("建库时向量模型发生降级，已保留原有索引。")
+            if fresh.shape != (len(pending), vec.dim):
+                raise ValueError("文档与向量数量或维度不符，已保留原有索引。")
+            vectors[pending] = fresh
+        vec.replace_all_chunks(to_index, vectors, profile=profile)
         fts.replace_all_chunks(to_index)
 
         _, hot_count = build_hot_context_snapshot(
@@ -104,6 +117,7 @@ def run_rebalance(
             "deduped_records": len(deduped),
             "hot_records": hot_count,
             "indexed_chunks": len(to_index),
+            "reused_vectors": len(to_index) - len(pending),
         }
 
 

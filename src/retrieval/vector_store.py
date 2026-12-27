@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import threading
+from dataclasses import asdict
+from itertools import chain
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -94,44 +96,92 @@ class LocalVectorStore:
             })
         return rows
 
-    def replace_all_chunks(self, chunks: Sequence[Chunk], vectors: np.ndarray) -> int:
+    def reuse_vectors(
+        self, chunks: Sequence[Chunk], profile: str, output: np.ndarray,
+    ) -> list[int]:
+        """只复用同模型、同文件、同正文且数值有效的语义向量，返回仍需计算的位置。"""
+        table = self._get_table()
+        if not chunks or table is None or "vector_profile" not in table.schema.names:
+            return list(range(len(chunks)))
+        by_id = {c.chunk_id: i for i, c in enumerate(chunks)}
+        found = np.zeros(len(chunks), dtype=bool)
+        reader = (table.search().where(f"vector_profile = {_sql_quote(profile)}")
+                  .select(["chunk_id", "source_path", "text", "vector"]).to_batches(512))
+        for batch in reader:
+            if not batch.num_rows:
+                continue
+            ids = batch.column("chunk_id").to_pylist()
+            paths = batch.column("source_path").to_pylist()
+            texts = batch.column("text").to_pylist()
+            values = batch.column("vector").flatten().to_numpy().reshape(len(ids), -1)
+            if values.shape[1] != self.dim:
+                continue
+            valid = np.isclose(np.linalg.norm(values, axis=1), 1, atol=0.02)
+            for row, cid in enumerate(ids):
+                i = by_id.get(cid)
+                if (i is not None and valid[row] and chunks[i].source_path == paths[row]
+                        and chunks[i].text == texts[row]):
+                    output[i] = values[row]
+                    found[i] = True
+        return np.flatnonzero(~found).tolist()
+
+    def replace_all_chunks(
+        self, chunks: Sequence[Chunk], vectors: np.ndarray, *, profile: str = "",
+    ) -> int:
         """全量重平衡专用：原子覆写整张向量表，彻底清理已删源文件的过期向量。"""
-        rows = self._build_rows(chunks, vectors) if chunks else []
+        if vectors.shape != (len(chunks), self.dim) or not np.isfinite(vectors).all():
+            raise ValueError("向量数量、维度或数值异常，未更新索引")
         if self._use_lancedb and self._db is not None:
             with self._table_lock:
                 self._table = None
-                existing = self._list_table_names()
-                if not rows:
-                    if "jarvis_chunks" in existing:
-                        try:
-                            self._db.drop_table("jarvis_chunks")
-                        except Exception:
-                            pass
+                if not chunks:
+                    if "jarvis_chunks" in self._list_table_names():
+                        self._db.drop_table("jarvis_chunks")
                     return 0
-                self._db.create_table("jarvis_chunks", data=rows, mode="overwrite")
-                return len(rows)
+
+                import pyarrow as pa
+
+                # 一次提交，按批传递 Arrow 数据，避免上千万个 Python 浮点对象同时驻留。
+                def batches():
+                    for start in range(0, len(chunks), 512):
+                        section = chunks[start:start + 512]
+                        metadata = [{**asdict(c), "vector_profile": profile} for c in section]
+                        data = pa.RecordBatch.from_pylist(metadata)
+                        flat = np.asarray(vectors[start:start + len(section)], dtype=np.float32).ravel()
+                        column = pa.FixedSizeListArray.from_arrays(pa.array(flat), self.dim)
+                        yield data.append_column("vector", column)
+
+                stream = batches()
+                first = next(stream)
+                reader = pa.RecordBatchReader.from_batches(first.schema, chain([first], stream))
+                self._db.create_table("jarvis_chunks", data=reader, mode="overwrite")
+                return len(chunks)
 
         meta_file = self.store_dir / "fallback_meta.json"
         vec_file = self.store_dir / "fallback_vecs.npy"
-        if not rows:
+        if not chunks:
             meta_file.unlink(missing_ok=True)
             vec_file.unlink(missing_ok=True)
             return 0
 
-        vecs_list: list[np.ndarray] = []
-        metas_list: list[dict[str, Any]] = []
-        for r in rows:
-            item = dict(r)
-            vecs_list.append(np.asarray(item.pop("vector"), dtype=np.float32))
-            metas_list.append(item)
-
         tmp_meta = meta_file.with_suffix(".json.tmp")
-        tmp_meta.write_text(json.dumps(metas_list, ensure_ascii=False), encoding="utf-8")
+        with tmp_meta.open("w", encoding="utf-8") as stream:
+            stream.write("[")
+            for i, chunk in enumerate(chunks):
+                if i:
+                    stream.write(",")
+                json.dump({**asdict(chunk), "vector_profile": profile}, stream, ensure_ascii=False)
+            stream.write("]")
+        tmp_vec = vec_file.with_suffix(".npy.tmp")
+        with tmp_vec.open("wb") as stream:
+            np.save(stream, np.asarray(vectors, dtype=np.float32))
+        tmp_vec.replace(vec_file)
         tmp_meta.replace(meta_file)
-        np.save(vec_file, np.stack(vecs_list, axis=0))
-        return len(rows)
+        return len(chunks)
 
-    def upsert_chunks(self, chunks: Sequence[Chunk], vectors: np.ndarray) -> int:
+    def upsert_chunks(
+        self, chunks: Sequence[Chunk], vectors: np.ndarray, *, profile: str = "",
+    ) -> int:
         """真正增量 Upsert：仅按 chunk_id 更新/插入目标记录，绝不抹除其他数据源的既有向量。"""
         if not chunks:
             return 0
@@ -142,11 +192,16 @@ class LocalVectorStore:
                 existing = self._list_table_names()
                 if "jarvis_chunks" in existing:
                     tbl = self._db.open_table("jarvis_chunks")
+                    if "vector_profile" in tbl.schema.names:
+                        for row in rows:
+                            row["vector_profile"] = profile
                     for i in range(0, len(rows), 200):
                         batch_ids = ", ".join(_sql_quote(r["chunk_id"]) for r in rows[i : i + 200])
                         tbl.delete(f"chunk_id IN ({batch_ids})")
                     tbl.add(rows)
                 else:
+                    for row in rows:
+                        row["vector_profile"] = profile
                     self._db.create_table("jarvis_chunks", data=rows)
                 self._table = None
             return len(rows)
@@ -165,6 +220,7 @@ class LocalVectorStore:
         for r in rows:
             item = dict(r)
             vec = np.asarray(item.pop("vector"), dtype=np.float32)
+            item["vector_profile"] = profile
             existing_meta[item["chunk_id"]] = item
             existing_vecs[item["chunk_id"]] = vec
 
@@ -188,13 +244,19 @@ class LocalVectorStore:
         speaker: str | None = None,
         tiers: Sequence[str] | None = None,
         top_k: int = 30,
+        profile: str | None = None,
     ) -> list[dict[str, Any]]:
         if self._use_lancedb:
             tbl = self._get_table()
             if tbl is None:
                 return []
+            # 旧表没有记录编码方式，重建前保留全文检索，避免混用哈希和语义向量。
+            if profile and "vector_profile" not in tbl.schema.names:
+                return []
             q = tbl.search(query_vec.astype(np.float32).tolist())
             filters = []
+            if profile:
+                filters.append(f"vector_profile = {_sql_quote(profile)}")
             if source_types:
                 quoted = ", ".join(_sql_quote(s) for s in source_types)
                 filters.append(f"source_type IN ({quoted})")
@@ -225,6 +287,8 @@ class LocalVectorStore:
 
         scored: list[tuple[float, dict[str, Any]]] = []
         for m, s in zip(metas, sims):
+            if profile and m.get("vector_profile") != profile:
+                continue
             if source_types and m["source_type"] not in source_types:
                 continue
             if cutoff_time and m["timestamp_end"] < cutoff_time:

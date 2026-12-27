@@ -592,10 +592,12 @@ def main() -> None:
     parser.add_argument("--force", action="store_true", help="强制重新导入已处理过的文件")
     args = parser.parse_args()
 
+    load_settings(PROJECT_ROOT)
+    use_cuda = args.cuda_models or os.getenv("JARVIS_RETRIEVAL_MODE", "fast") == "cuda"
     res = import_wechat_folder(
         inbox_dir=Path(args.inbox),
         source_id=args.source,
-        mock_models=not args.cuda_models,
+        mock_models=not use_cuda,
         force=args.force,
     )
     print(json.dumps(res, ensure_ascii=False, indent=2))

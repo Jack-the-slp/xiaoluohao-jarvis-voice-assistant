@@ -83,6 +83,7 @@ class HybridSearchEngine:
         q_vec = self.embedder.encode_query(query)
         vec_hits = self.vector_store.search(
             query_vec=q_vec,
+            profile=self.embedder.vector_profile,
             source_types=source_types,
             cutoff_time=cutoff_time,
             date_from=date_from,

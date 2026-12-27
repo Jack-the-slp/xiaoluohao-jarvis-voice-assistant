@@ -125,17 +125,17 @@ class FTSStore:
                         timestamp_start, timestamp_end, speakers, tier, text
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    [
+                    (
                         (
                             c.chunk_id, c.source_type, c.source_path, c.line_start, c.line_end,
                             c.timestamp_start, c.timestamp_end, c.speakers, c.tier, c.text,
                         )
                         for c in chunks
-                    ],
+                    ),
                 )
                 conn.executemany(
                     "INSERT INTO chunks_fts (chunk_id, tokenized_text) VALUES (?, ?)",
-                    [(c.chunk_id, tokenize_zh(c.text)) for c in chunks],
+                    ((c.chunk_id, tokenize_zh(c.text)) for c in chunks),
                 )
         return len(chunks)
 

@@ -222,13 +222,16 @@ class DBSkillRouter:
         has_books = "books" in active_sids
 
         zh_vec = self.embedder.encode_query(query)
+        zh_profile = self.embedder.vector_profile
         en_query = query
         en_vec = zh_vec
+        en_profile = zh_profile
         if has_books and has_chinese(query):
             _expanded, en_terms = expand_query_for_books(query)
             if en_terms:
                 en_query = " ".join(en_terms)
                 en_vec = self.embedder.encode_query(en_query)
+                en_profile = self.embedder.vector_profile
                 if trace:
                     trace.add_audit("bilingual_query_expanded", {"original": query, "en_terms": en_terms})
 
@@ -272,6 +275,7 @@ class DBSkillRouter:
                     ("vec", pool_exec.submit(
                         self.vec.search,
                         query_vec=zh_vec,
+                        profile=zh_profile,
                         source_types=zh_sids,
                         cutoff_time=min_cutoff_zh,
                         date_from=eff_from_zh,
@@ -299,6 +303,7 @@ class DBSkillRouter:
                     ("vec", pool_exec.submit(
                         self.vec.search,
                         query_vec=en_vec,
+                        profile=en_profile,
                         source_types=["books"],
                         cutoff_time=b_cutoff,
                         date_from=b_from,

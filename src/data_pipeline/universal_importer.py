@@ -655,15 +655,18 @@ def main() -> None:
     parser.add_argument("--force", action="store_true", help="忽略去重指纹强制重导")
     args = parser.parse_args()
 
+    # 双击一键导入时沿用桌面端配置，避免覆盖已有的语义索引。
+    load_settings(PROJECT_ROOT)
+    use_cuda = args.cuda_models or os.getenv("JARVIS_RETRIEVAL_MODE", "fast") == "cuda"
     if args.folder:
         res = import_directory_to_source(
             Path(args.folder),
             source_id=args.source,
-            mock_models=not args.cuda_models,
+            mock_models=not use_cuda,
             force=args.force,
         )
     else:
-        res = scan_all_inboxes(mock_models=not args.cuda_models, force=args.force)
+        res = scan_all_inboxes(mock_models=not use_cuda, force=args.force)
     print(json.dumps(res, ensure_ascii=False, indent=2))
 
 

@@ -33,6 +33,13 @@ class LocalEmbedder:
         if not mock_mode and not lazy_load:
             self._load_real_model()
 
+    @property
+    def vector_profile(self) -> str:
+        """只有相同编码方式的向量才能复用和比较。"""
+        if self.mock_mode:
+            return f"hash-v1:{self.truncate_dim}"
+        return f"windows-v1:{self.model_id}:{self.truncate_dim}:{int(self.text_only)}"
+
     def _release_cuda(self) -> None:
         self._model = None
         gc.collect()
@@ -86,6 +93,41 @@ class LocalEmbedder:
                 vecs[row_idx] /= norm
         return vecs
 
+    def _encode_document_windows(self, texts: Sequence[str], titles: Sequence[str] | None) -> np.ndarray:
+        """限制每批实际 token 数。超长单行分窗编码，再按长度加权合并，保留原文行号。"""
+        if titles is not None and len(titles) != len(texts):
+            raise ValueError("文档与标题数量不一致")
+        result = np.zeros((len(texts), self.truncate_dim), dtype=np.float32)
+        tokenizer = self._model.tokenizer
+        for start in range(0, len(texts), 512):
+            docs = texts[start:start + 512]
+            encoded = tokenizer(list(docs), add_special_tokens=False, truncation=False)
+            windows = []
+            for offset, ids in enumerate(encoded["input_ids"]):
+                idx = start + offset
+                prefix = f"title: {titles[idx]} | text: " if titles is not None else ""
+                for pos in range(0, max(1, len(ids)), 1024):
+                    part = ids[pos:pos + 1024]
+                    content = docs[offset] if len(ids) <= 1024 else tokenizer.decode(part)
+                    windows.append((idx, max(1, len(part)), prefix + content))
+            windows.sort(key=lambda w: w[1], reverse=True)
+            i = 0
+            while i < len(windows):
+                size = min(32, max(1, 8192 // (windows[i][1] + 96)))
+                batch = windows[i:i + size]
+                vectors = self._model.encode(
+                    [w[2] for w in batch], batch_size=len(batch), show_progress_bar=False,
+                    prompt_name="Document" if titles is None else None,
+                    truncate_dim=self.truncate_dim, normalize_embeddings=True, convert_to_numpy=True,
+                )
+                for (idx, weight, _), vector in zip(batch, vectors, strict=True):
+                    result[idx] += np.asarray(vector, dtype=np.float32) * weight
+                i += len(batch)
+        norms = np.linalg.norm(result, axis=1, keepdims=True)
+        if not np.isfinite(norms).all() or (norms <= 0).any():
+            raise RuntimeError("文档向量异常，已中止本次建库。")
+        return result / norms
+
     def encode_documents(self, texts: Sequence[str], titles: Sequence[str] | None = None) -> np.ndarray:
         if not texts:
             return np.zeros((0, self.truncate_dim), dtype=np.float32)
@@ -93,36 +135,15 @@ class LocalEmbedder:
             return self._mock_encode(texts)
         self._ensure_model()
         if self.mock_mode or self._model is None:
-            return self._mock_encode(texts)
+            raise RuntimeError("语义模型未能加载，已停止建库并保留原索引。")
 
         try:
-            if titles:
-                formatted = [f"title: {t} | text: {doc}" for t, doc in zip(titles, texts)]
-                emb = self._model.encode(
-                    formatted,
-                    truncate_dim=self.truncate_dim,
-                    normalize_embeddings=True,
-                    convert_to_numpy=True,
-                )
-            else:
-                emb = self._model.encode(
-                    list(texts),
-                    prompt_name="Document",
-                    truncate_dim=self.truncate_dim,
-                    normalize_embeddings=True,
-                    convert_to_numpy=True,
-                )
-            arr = np.asarray(emb, dtype=np.float32)
-            if np.isnan(arr).any():
-                raise RuntimeError("检测到 NaN 向量，请检查模型精度是否为 bfloat16/float32（严禁 float16）。")
-            return arr
+            return self._encode_document_windows(texts, titles)
         except Exception as exc:
             err_l = str(exc).lower()
             if "cuda" in err_l or "out of memory" in err_l or "oom" in err_l:
-                print(f"[Embedder Warning] 文档向量化 CUDA 显存不足，自动降级：{exc}")
                 self._release_cuda()
-                self.mock_mode = True
-                return self._mock_encode(texts)
+                raise RuntimeError("文档向量化显存不足，已停止建库并保留原索引。") from exc
             raise
 
     def encode_query(self, query: str) -> np.ndarray:

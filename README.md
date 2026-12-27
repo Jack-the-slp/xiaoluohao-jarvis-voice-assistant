@@ -1,4 +1,4 @@
-# 小螺号-贾维斯-本地化知识库语音助手（v2.0.23 开源框架版）
+# 小螺号-贾维斯-本地化知识库语音助手（v2.0.24 开源框架版）
 
 ![小螺号-贾维斯 Banner](docs/images/hero-banner.png)
 
@@ -9,11 +9,13 @@
 
 > **隐私声明**：本开源仓库仅包含完整程序框架、配置模板与一键安装脚本，**不包含任何 API 密钥、聊天记录、个人知识库资料、本地模型权重或录屏文件**。密钥和本地资料分别保存在 `.env` 与 `data/`，默认不纳入版本控制。使用云端推理、实时语音或联网检索时，相应的提问、上下文、音频或检索片段会发送至所选服务。正则脱敏只能覆盖部分格式，无法保证匿名。
 
-### v2.0.23 使用提示
+### v2.0.24 使用提示
 
-[下载 Windows 安装包](https://github.com/Jack-the-slp/xiaoluohao-jarvis-voice-assistant/releases/download/v2.0.23/xiaoluohao-jarvis-voice-assistant-v2.0.23-windows.zip) · [查看更新说明和 SHA256](https://github.com/Jack-the-slp/xiaoluohao-jarvis-voice-assistant/releases/tag/v2.0.23)
+[下载 Windows 安装包](https://github.com/Jack-the-slp/xiaoluohao-jarvis-voice-assistant/releases/download/v2.0.24/xiaoluohao-jarvis-voice-assistant-v2.0.24-windows.zip) · [查看更新说明和 SHA256](https://github.com/Jack-the-slp/xiaoluohao-jarvis-voice-assistant/releases/tag/v2.0.24)
 
-- 升级前结束对话和录屏，停止旧后台并备份配置和资料。启动后打开 [本机健康检查](http://127.0.0.1:8765/api/health)，确认版本为 `2.0.23`。已有资料库建议在左侧点击一次「重建索引」，让旧记录也应用按来源去重和倒序时间范围修正。
+- 升级前结束对话和录屏，停止旧后台并备份配置和资料。启动后打开 [本机健康检查](http://127.0.0.1:8765/api/health)，确认版本为 `2.0.24`。若旧版停止脚本仍留下后台，可把新版 `scripts/stop.ps1` 更新到原安装目录，再运行「停止服务.bat」。
+- **已有资料库请选好检索模式后点击一次「重建索引」。** 旧向量没有模型标记，在完成重建之前保留全文检索。日后切换检索模式或更换向量模型，也请重建一次。新版的资料与微信导入命令会沿用桌面检索模式。
+- 深度语义建库会把超长记录分段编码，再按长度合并。显存不足导致编码中断时保留原索引。后续重建可从 LanceDB 复用模型、文件、行号和正文均匹配的向量。全文索引与近期摘要仍会刷新。
 - 选择专业书籍等资料来源后，仍可输入「帮我记一个待办：整理本周资料」。输入法选词不会触发发送。检索会逐行核对日期和发言人，换话题时不会直接套用上一次的引用。
 - 自定义文字接口使用 `127.0.0.1`、`localhost` 或 `[::1]` 时，普通文字问答停用自动联网补充，接口失败也不会自动改用 Gemini。混合模式仍可主动搜索网页或开启云端语音。更换自定义接口或 Magpie 地址时，请填入对应的新密钥，或明确勾选清除旧密钥。
 - 语音对话中更换设备会请求重连。设备列表未加载完成时保存设置，原来的麦克风和扬声器选择会保留。
