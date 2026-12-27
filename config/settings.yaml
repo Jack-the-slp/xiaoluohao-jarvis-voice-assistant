@@ -1,6 +1,6 @@
 app:
   name: "Jarvis AI Personal Assistant"
-  version: "2.0.19"
+  version: "2.0.20"
   timezone: "Asia/Shanghai"
   privacy_mode: "hybrid"        # hybrid | offline
   redact_pii_before_cloud: true

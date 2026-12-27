@@ -317,8 +317,10 @@ class SpeakerPlayer:
         self._empty_since: float = 0.0
         self._need_fade_in: bool = False
         self._last_play_ts: float = 0.0
+        self._play_started_at: float = 0.0
         self._last_out_rms: float = 0.0
         self._last_audible_rms: float = 0.0
+        self._recent_rms_window: deque[tuple[float, float]] = deque(maxlen=16)
         self._last_status_warn_ts: float = 0.0
 
     @property
@@ -330,6 +332,13 @@ class SpeakerPlayer:
             return True
         return (time.perf_counter() - self._last_play_ts) < tail_sec
 
+    @property
+    def play_age_sec(self) -> float:
+        """返回本轮连续开口已持续的秒数，用于防止起声瞬间被外放回声自打断。"""
+        if self._play_started_at <= 0.0:
+            return 0.0
+        return max(0.0, time.perf_counter() - self._play_started_at)
+
     def recent_output_rms(self) -> float:
         """返回当前或刚结束（350ms内）的扬声器输出 RMS，防止短暂欠载误降外放打断阈值。"""
         if self._playing and self._last_out_rms > 0.001:
@@ -339,6 +348,15 @@ class SpeakerPlayer:
             decay = max(0.0, 1.0 - elapsed / 0.35)
             return self._last_audible_rms * (0.45 + 0.55 * decay)
         return 0.0
+
+    def recent_peak_rms(self, window_sec: float = 0.55) -> float:
+        """返回最近 window_sec 内扬声器输出峰值 RMS，覆盖硬件缓冲延迟与室内余响。"""
+        now = time.perf_counter()
+        peak = self.recent_output_rms()
+        for ts, r in list(self._recent_rms_window):
+            if (now - ts) <= window_sec and r > peak:
+                peak = r
+        return peak
 
     def mark_drain(self) -> None:
         """标记本轮语音已收尾，允许不足 300ms 的短尾音立刻播完。"""
@@ -380,8 +398,10 @@ class SpeakerPlayer:
             self._empty_since = 0.0
             self._need_fade_in = False
             self._last_play_ts = 0.0
+            self._play_started_at = 0.0
             self._last_out_rms = 0.0
             self._last_audible_rms = 0.0
+            self._recent_rms_window.clear()
         return dropped
 
     def _audio_callback(self, outdata: memoryview, frames: int, _time_info: Any, status: Any) -> None:
@@ -455,6 +475,8 @@ class SpeakerPlayer:
 
         # 锁外完成淡入淡出、写入硬件输出、RMS 计算与录课采集，最大限度压缩持锁时间
         if played is not None:
+            if self._play_started_at <= 0.0:
+                self._play_started_at = now
             if do_fade_in or do_fade_out:
                 played = _apply_edge_fade(played, fade_in=do_fade_in, fade_out=do_fade_out)
             outdata[:] = played
@@ -462,9 +484,12 @@ class SpeakerPlayer:
             self._last_out_rms = rms
             if rms > 0.002:
                 self._last_audible_rms = rms
+                self._recent_rms_window.append((now, rms))
             if recording_audio_tap.is_active:
                 recording_audio_tap.feed_pcm16(played, sample_rate=self.sample_rate)
         else:
+            if self._play_started_at > 0.0 and self._last_play_ts > 0.0 and (now - self._last_play_ts) >= 0.70:
+                self._play_started_at = 0.0
             outdata[:] = b"\x00" * needed
 
     def start(self) -> None:
@@ -542,6 +567,7 @@ class VoiceLiveGateway:
         self._waiting_reply_since = 0.0
         self._server_turn_active = False
         self._drop_audio_until_turn_end = False
+        self._drop_audio_since = 0.0
         self._barge_in_guard_until = 0.0
         self._recent_pcm_ring: deque[bytes] = deque(maxlen=190)  # ~6s 滚动录音缓冲，兜底「立即回复」
         self.silence_wait_sec = 0.8
@@ -594,6 +620,7 @@ class VoiceLiveGateway:
             # 2) 若云端仍在流式下发旧回复，开启丢弃保护直到该轮 interrupted / turn_complete；
             # 3) 给予 250ms 防余音保护，不手动发送 ActivityStart/ActivityEnd 以免与云端自动 VAD 冲突。
             self._drop_audio_until_turn_end = self._server_turn_active
+            self._drop_audio_since = time.perf_counter() if self._drop_audio_until_turn_end else 0.0
             self._waiting_reply = False
             self._was_playing = False
             self._user_speaking = False
@@ -634,6 +661,7 @@ class VoiceLiveGateway:
         self._waiting_reply = True
         self._waiting_reply_since = time.perf_counter()
         self._drop_audio_until_turn_end = False
+        self._drop_audio_since = 0.0
         try:
             await self._session.send_realtime_input(audio_stream_end=True)
         except Exception as exc:
@@ -660,43 +688,56 @@ class VoiceLiveGateway:
                 query = str(args.get("query", "")).strip()
                 use_deep = bool(args.get("use_deep_model", False))
                 source_id = args.get("source_id") or None
-                result = await asyncio.to_thread(
-                    self.orchestrator.answer,
-                    query,
-                    use_deep,
-                    None,
-                    self.mock_llm,
-                    source_id,
-                    None,
-                    None,
-                    None,
-                    False,
-                    True,
-                )
-                elapsed = time.perf_counter() - t0
-                self.on_card(format_citation_card(query, result, elapsed))
-                self._emit(
-                    {
-                        "type": "citation_card",
-                        "query": query,
+                try:
+                    result = await asyncio.wait_for(
+                        asyncio.to_thread(
+                            self.orchestrator.answer,
+                            query,
+                            use_deep,
+                            None,
+                            self.mock_llm,
+                            source_id,
+                            None,
+                            None,
+                            None,
+                            False,
+                            True,
+                        ),
+                        timeout=25.0,
+                    )
+                except asyncio.TimeoutError:
+                    response_payload = {
+                        "answer": "本地知识库本次深度检索耗时较长，请先基于已知信息简短回复用户，并提醒可在设置中切换为快速检索模式。",
+                        "citations": [],
+                        "timed_out": True,
+                    }
+                    result = None
+
+                if result is not None:
+                    elapsed = time.perf_counter() - t0
+                    self.on_card(format_citation_card(query, result, elapsed))
+                    self._emit(
+                        {
+                            "type": "citation_card",
+                            "query": query,
+                            "answer": result.get("answer", ""),
+                            "citations": result.get("citations", []),
+                            "evidence": result.get("evidence", []),
+                            "request_id": result.get("request_id", ""),
+                            "elapsed_sec": round(elapsed, 2),
+                        }
+                    )
+                    ev_brief = [
+                        {"citation": e.get("citation", ""), "snippet": str(e.get("text", ""))[:180]}
+                        for e in (result.get("evidence") or [])[:4]
+                    ]
+                    response_payload = {
                         "answer": result.get("answer", ""),
                         "citations": result.get("citations", []),
-                        "evidence": result.get("evidence", []),
+                        "used_web_fallback": bool(result.get("used_web_fallback")),
+                        "evidence_summary": ev_brief,
                         "request_id": result.get("request_id", ""),
-                        "elapsed_sec": round(elapsed, 2),
                     }
-                )
-                ev_brief = [
-                    {"citation": e.get("citation", ""), "snippet": str(e.get("text", ""))[:180]}
-                    for e in (result.get("evidence") or [])[:4]
-                ]
-                response_payload = {
-                    "answer": result.get("answer", ""),
-                    "citations": result.get("citations", []),
-                    "used_web_fallback": bool(result.get("used_web_fallback")),
-                    "evidence_summary": ev_brief,
-                    "request_id": result.get("request_id", ""),
-                }
             elif tool_name == "search_web":
                 q = str(args.get("query", "")).strip()
                 open_browser = bool(args.get("open_in_browser", False))
@@ -918,6 +959,9 @@ class VoiceLiveGateway:
                 )
         finally:
             self._delegations.pop(call_id, None)
+            if not self._delegations and not self.speaker.is_playing:
+                self._waiting_reply = True
+                self._waiting_reply_since = time.perf_counter()
 
     def _build_live_config(self) -> Any:
         from google.genai import types
@@ -1145,17 +1189,26 @@ class VoiceLiveGateway:
     async def _mic_sender_loop(self, session: Any, mic_queue: asyncio.Queue[bytes]) -> None:
         from google.genai import types
 
-        preroll: deque[bytes] = deque(maxlen=6)  # ~384ms 滚动预缓冲，打断时保留首字
-        echo_baseline = 0.010
+        preroll: deque[bytes] = deque(maxlen=2)  # 外放模式仅保留最近 2 帧 (~128ms) 触发帧，绝不回灌自身回声
+        echo_baseline = 0.025
+        echo_gain = 0.65
         noise_floor = 0.004
         barge_hits = 0
 
         while not self._stop_event.is_set():
+            tail_sec = 0.30 if self.headset_mode else 0.70
             try:
                 pcm_chunk = await asyncio.wait_for(mic_queue.get(), timeout=0.15)
             except asyncio.TimeoutError:
+                now_t = time.perf_counter()
+                if self._drop_audio_until_turn_end and (now_t - self._drop_audio_since) >= 2.0:
+                    self._drop_audio_until_turn_end = False
+                    self._drop_audio_since = 0.0
+                if self._waiting_reply and not self._delegations and (now_t - self._waiting_reply_since) >= 8.0:
+                    self._waiting_reply = False
+                    self._emit({"type": "voice_state", "state": "listening", "detail": "云端响应超时，已自动恢复聆听"})
                 # 播报彻底结束后，自动把 UI 状态从 speaking 切回 listening
-                if self._was_playing and not self.speaker.is_playing_or_tail(0.35):
+                if self._was_playing and not self.speaker.is_playing_or_tail(tail_sec):
                     self._was_playing = False
                     self._waiting_reply = False
                     barge_hits = 0
@@ -1163,8 +1216,14 @@ class VoiceLiveGateway:
                 continue
 
             now = time.perf_counter()
+            if self._drop_audio_until_turn_end and (now - self._drop_audio_since) >= 2.0:
+                self._drop_audio_until_turn_end = False
+                self._drop_audio_since = 0.0
+            if self._waiting_reply and not self._delegations and (now - self._waiting_reply_since) >= 8.0:
+                self._waiting_reply = False
+                self._emit({"type": "voice_state", "state": "listening", "detail": "云端响应超时，已自动恢复聆听"})
             rms = compute_pcm16_rms(pcm_chunk)
-            playing_now = self.speaker.is_playing_or_tail(0.35)
+            playing_now = self.speaker.is_playing_or_tail(tail_sec)
 
             if playing_now:
                 self._was_playing = True
@@ -1181,25 +1240,35 @@ class VoiceLiveGateway:
                 self._emit({"type": "audio_level", "level": display_lvl, "speaking": self.speaker.is_playing})
 
             if playing_now:
-                preroll.append(pcm_chunk)
                 if not self.headset_mode:
-                    spk_rms = self.speaker.recent_output_rms()
-                    if spk_rms > 0.015:
-                        # 外放发声期：防短暂欠载余响误触自打断，同时保持可随时插话
-                        barge_th = max(0.026, min(0.095, echo_baseline * 1.65 + 0.012))
-                    else:
-                        # 句间微停顿 / 尾音期：几乎无外放声，轻声开口即可秒断
-                        barge_th = max(0.016, min(0.045, noise_floor * 2.5 + 0.006))
+                    spk_peak = self.speaker.recent_peak_rms(0.55)
+                    expected_echo = max(echo_baseline, spk_peak * echo_gain)
+                    barge_th = max(0.068, min(0.24, expected_echo * 1.85 + 0.025))
+                    play_age = self.speaker.play_age_sec
+
+                    # 新开口前 0.40s 内仅学习自适应回声基线，禁止自动语音打断（防「好的/明白了」起声瞬间自断）
+                    if play_age < 0.40:
+                        barge_hits = 0
+                        preroll.clear()
+                        if spk_peak > 0.012:
+                            echo_baseline = max(0.008, min(0.14, echo_baseline * 0.90 + rms * 0.10))
+                            est_gain = max(0.15, min(1.60, rms / spk_peak))
+                            echo_gain = echo_gain * 0.90 + est_gain * 0.10
+                        continue
 
                     if rms >= barge_th:
-                        barge_hits += 2 if rms >= barge_th * 1.45 else 1
+                        barge_hits += 1
+                        preroll.append(pcm_chunk)
                     else:
                         barge_hits = max(0, barge_hits - 1)
-                        # 仅在稳定外放回声且非人声突升时缓慢跟踪基线，防止用户开头声浪反向拉高阈值
-                        if spk_rms > 0.015 and rms < max(0.035, echo_baseline * 1.65):
-                            echo_baseline = max(0.004, min(0.048, echo_baseline * 0.94 + rms * 0.06))
+                        preroll.clear()
+                        # 无上限死锁：持续跟踪本机外放回声基线与声学耦合增益
+                        if spk_peak > 0.012 and barge_hits == 0:
+                            echo_baseline = max(0.008, min(0.14, echo_baseline * 0.90 + rms * 0.10))
+                            est_gain = max(0.15, min(1.60, rms / spk_peak))
+                            echo_gain = echo_gain * 0.90 + est_gain * 0.10
 
-                    if barge_hits >= 2:
+                    if barge_hits >= 4:
                         barge_hits = 0
                         await self.handle_barge_in(reason="user_speech")
                         while preroll:
@@ -1262,12 +1331,16 @@ class VoiceLiveGateway:
                         self.speaker.flush()
                         self._server_turn_active = False
                         self._drop_audio_until_turn_end = False
+                        self._drop_audio_since = 0.0
                         assistant_buf.clear()
                         self._emit({"type": "voice_state", "state": "listening"})
                         continue
 
                     in_tr = getattr(sc, "input_transcription", None)
                     if in_tr and getattr(in_tr, "text", None):
+                        if self._drop_audio_until_turn_end and (time.perf_counter() - self._drop_audio_since) >= 0.35:
+                            self._drop_audio_until_turn_end = False
+                            self._drop_audio_since = 0.0
                         user_buf.append(in_tr.text)
                         self._emit({"type": "transcript", "role": "user", "text": in_tr.text})
 
@@ -1279,6 +1352,9 @@ class VoiceLiveGateway:
                     model_turn = getattr(sc, "model_turn", None)
                     if model_turn and getattr(model_turn, "parts", None):
                         self._server_turn_active = True
+                        if self._drop_audio_until_turn_end and (time.perf_counter() - self._drop_audio_since) >= 2.0:
+                            self._drop_audio_until_turn_end = False
+                            self._drop_audio_since = 0.0
                         if not self._drop_audio_until_turn_end:
                             for part in model_turn.parts:
                                 inline_data = getattr(part, "inline_data", None)
@@ -1295,6 +1371,7 @@ class VoiceLiveGateway:
                         u_txt = "".join(user_buf).strip()
                         a_txt = "" if self._drop_audio_until_turn_end else "".join(assistant_buf).strip()
                         self._drop_audio_until_turn_end = False
+                        self._drop_audio_since = 0.0
                         user_buf.clear()
                         assistant_buf.clear()
                         if u_txt or a_txt:
