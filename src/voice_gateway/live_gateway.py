@@ -46,7 +46,13 @@ CHANNELS = 1
 SAMPLE_WIDTH = 2
 INPUT_CHUNK_FRAMES = 1024
 OUTPUT_CHUNK_FRAMES = 1440  # 60ms @ 24kHz，降低 Windows PortAudio 回调欠载风险
-PREBUFFER_BYTES = int(OUTPUT_SAMPLE_RATE * SAMPLE_WIDTH * 0.18)  # 180ms 抗网络抖动预缓冲
+PREBUFFER_BYTES = int(OUTPUT_SAMPLE_RATE * SAMPLE_WIDTH * 0.30)  # 300ms 抗网络抖动初始预缓冲
+REPRIME_IDLE_SEC = 0.55  # 句中短暂欠载后保持已起播状态，连续静音超过 550ms 才重新预缓冲
+
+try:
+    import numpy as _np
+except Exception:
+    _np = None
 
 VOICE_SYSTEM_INSTRUCTION = (
     "你是运行在用户 Windows 11 桌面上的长期**简体中文**个人语音助手（具体名字以下方【当前形象与身份】为准，严禁使用繁体字）。\n"
@@ -70,9 +76,43 @@ def compute_pcm16_rms(pcm_bytes: bytes) -> float:
     n_samples = len(pcm_bytes) // 2
     if n_samples == 0:
         return 0.0
+    if _np is not None:
+        arr = _np.frombuffer(pcm_bytes, dtype=_np.int16, count=n_samples)
+        return float(_np.sqrt(_np.mean(arr.astype(_np.float32) ** 2)) / 32768.0)
     samples = struct.unpack(f"<{n_samples}h", pcm_bytes[: n_samples * 2])
     mean_sq = sum(s * s for s in samples) / n_samples
     return math.sqrt(mean_sq) / 32768.0
+
+
+def _apply_edge_fade(
+    pcm_bytes: bytes,
+    fade_in: bool = False,
+    fade_out: bool = False,
+    fade_samples: int = 96,
+) -> bytes:
+    """对断流边缘做 4ms 线性淡入/淡出（96 样本 @ 24kHz），消除欠载咔哒爆音。"""
+    if not pcm_bytes or (not fade_in and not fade_out):
+        return pcm_bytes
+    n_samples = len(pcm_bytes) // 2
+    if n_samples <= 1:
+        return pcm_bytes
+    k = min(fade_samples, n_samples)
+    if _np is not None:
+        arr = _np.frombuffer(pcm_bytes, dtype=_np.int16, count=n_samples).astype(_np.float32).copy()
+        if fade_in:
+            arr[:k] *= _np.linspace(0.0, 1.0, k, dtype=_np.float32)
+        if fade_out:
+            arr[-k:] *= _np.linspace(1.0, 0.0, k, dtype=_np.float32)
+        return _np.clip(arr, -32768.0, 32767.0).astype(_np.int16).tobytes()
+    samples = list(struct.unpack(f"<{n_samples}h", pcm_bytes[: n_samples * 2]))
+    denom = float(max(1, k - 1))
+    if fade_in:
+        for i in range(k):
+            samples[i] = int(samples[i] * (i / denom))
+    if fade_out:
+        for i in range(k):
+            samples[n_samples - k + i] = int(samples[n_samples - k + i] * (1.0 - i / denom))
+    return struct.pack(f"<{n_samples}h", *samples)
 
 
 _KNOWN_GEMINI_TEXT_MODELS = (
@@ -274,8 +314,12 @@ class SpeakerPlayer:
         self._playing = False
         self._primed = False
         self._draining = False
+        self._empty_since: float = 0.0
+        self._need_fade_in: bool = False
         self._last_play_ts: float = 0.0
         self._last_out_rms: float = 0.0
+        self._last_audible_rms: float = 0.0
+        self._last_status_warn_ts: float = 0.0
 
     @property
     def is_playing(self) -> bool:
@@ -287,22 +331,25 @@ class SpeakerPlayer:
         return (time.perf_counter() - self._last_play_ts) < tail_sec
 
     def recent_output_rms(self) -> float:
-        """返回当前或刚结束（220ms内）的扬声器输出 RMS，用于区分外放发声期与句间静音期。"""
-        if self._playing:
+        """返回当前或刚结束（350ms内）的扬声器输出 RMS，防止短暂欠载误降外放打断阈值。"""
+        if self._playing and self._last_out_rms > 0.001:
             return self._last_out_rms
-        if (time.perf_counter() - self._last_play_ts) < 0.22:
-            return self._last_out_rms * 0.5
+        elapsed = time.perf_counter() - self._last_play_ts
+        if elapsed < 0.35 and self._last_audible_rms > 0.0:
+            decay = max(0.0, 1.0 - elapsed / 0.35)
+            return self._last_audible_rms * (0.45 + 0.55 * decay)
         return 0.0
 
     def mark_drain(self) -> None:
-        """标记本轮语音已收尾，允许不足 180ms 的短尾音立刻播完。"""
+        """标记本轮语音已收尾，允许不足 300ms 的短尾音立刻播完。"""
         with self._lock:
             self._draining = True
 
     def enqueue(self, pcm_bytes: bytes) -> None:
         if not pcm_bytes:
             return
-        self._draining = False
+        with self._lock:
+            self._draining = False
         try:
             self._pcm_queue.put_nowait(pcm_bytes)
         except queue.Full:
@@ -330,12 +377,24 @@ class SpeakerPlayer:
             self._playing = False
             self._primed = False
             self._draining = False
+            self._empty_since = 0.0
+            self._need_fade_in = False
             self._last_play_ts = 0.0
             self._last_out_rms = 0.0
+            self._last_audible_rms = 0.0
         return dropped
 
-    def _audio_callback(self, outdata: memoryview, frames: int, _time_info: Any, _status: Any) -> None:
+    def _audio_callback(self, outdata: memoryview, frames: int, _time_info: Any, status: Any) -> None:
         needed = frames * CHANNELS * SAMPLE_WIDTH
+        now = time.perf_counter()
+        if status and (now - self._last_status_warn_ts) >= 3.0:
+            self._last_status_warn_ts = now
+            print(f"[Speaker Warning] {status}", file=sys.stderr)
+
+        played: bytes | None = None
+        do_fade_in = False
+        do_fade_out = False
+
         with self._lock:
             # 一次性尽量排空队列到缓冲，避免逐包加锁导致抖动
             while True:
@@ -345,41 +404,68 @@ class SpeakerPlayer:
                 except queue.Empty:
                     break
 
-            # 抗抖动预缓冲：新开口凑够 180ms（或收到 turn_complete）后再丝滑起播
+            # 仅在新回合首播（not _primed）时等待 300ms 抗抖动预缓冲；
+            # 句中短暂欠载后保持 _primed=True，新音频到达立刻无缝续播！
             if not self._primed and not self._draining and len(self._buffer) < PREBUFFER_BYTES:
-                outdata[:] = b"\x00" * needed
                 self._playing = False
                 self._last_out_rms = 0.0
-                return
-
-            if len(self._buffer) >= needed:
-                self._primed = True
+            elif len(self._buffer) >= needed:
+                if not self._primed:
+                    self._primed = True
+                do_fade_in = self._need_fade_in
+                self._need_fade_in = False
+                self._empty_since = 0.0
                 played = bytes(self._buffer[:needed])
-                outdata[:] = played
                 del self._buffer[:needed]
                 self._playing = True
-                self._last_play_ts = time.perf_counter()
-                self._last_out_rms = compute_pcm16_rms(played)
-                if recording_audio_tap.is_active:
-                    recording_audio_tap.feed_pcm16(played, sample_rate=self.sample_rate)
+                self._last_play_ts = now
             elif len(self._buffer) > 0:
                 avail = len(self._buffer)
+                do_fade_in = self._need_fade_in
+                do_fade_out = True
+                self._need_fade_in = True
+                self._empty_since = now
                 played = bytes(self._buffer) + b"\x00" * (needed - avail)
-                outdata[:] = played
                 self._buffer.clear()
                 self._playing = True
-                self._primed = False
-                self._draining = False
-                self._last_play_ts = time.perf_counter()
-                self._last_out_rms = compute_pcm16_rms(played)
-                if recording_audio_tap.is_active:
-                    recording_audio_tap.feed_pcm16(played, sample_rate=self.sample_rate)
+                self._last_play_ts = now
+                if self._draining:
+                    self._primed = False
+                    self._draining = False
+                    self._need_fade_in = False
+                    self._empty_since = 0.0
             else:
-                outdata[:] = b"\x00" * needed
                 self._playing = False
-                self._primed = False
-                self._draining = False
                 self._last_out_rms = 0.0
+                if self._primed:
+                    if self._draining:
+                        self._primed = False
+                        self._draining = False
+                        self._need_fade_in = False
+                        self._empty_since = 0.0
+                    else:
+                        if self._empty_since == 0.0:
+                            self._empty_since = now
+                        elif (now - self._empty_since) >= REPRIME_IDLE_SEC:
+                            self._primed = False
+                            self._need_fade_in = False
+                            self._empty_since = 0.0
+                        else:
+                            self._need_fade_in = True
+
+        # 锁外完成淡入淡出、写入硬件输出、RMS 计算与录课采集，最大限度压缩持锁时间
+        if played is not None:
+            if do_fade_in or do_fade_out:
+                played = _apply_edge_fade(played, fade_in=do_fade_in, fade_out=do_fade_out)
+            outdata[:] = played
+            rms = compute_pcm16_rms(played)
+            self._last_out_rms = rms
+            if rms > 0.002:
+                self._last_audible_rms = rms
+            if recording_audio_tap.is_active:
+                recording_audio_tap.feed_pcm16(played, sample_rate=self.sample_rate)
+        else:
+            outdata[:] = b"\x00" * needed
 
     def start(self) -> None:
         import sounddevice as sd
@@ -1099,11 +1185,11 @@ class VoiceLiveGateway:
                 if not self.headset_mode:
                     spk_rms = self.speaker.recent_output_rms()
                     if spk_rms > 0.015:
-                        # 外放发声期：适配本机 USB 麦实测音量（0.025~0.045），下限降至 0.022，倍率 1.55x
-                        barge_th = max(0.022, min(0.085, echo_baseline * 1.55 + 0.010))
+                        # 外放发声期：防短暂欠载余响误触自打断，同时保持可随时插话
+                        barge_th = max(0.026, min(0.095, echo_baseline * 1.65 + 0.012))
                     else:
                         # 句间微停顿 / 尾音期：几乎无外放声，轻声开口即可秒断
-                        barge_th = max(0.015, min(0.045, noise_floor * 2.5 + 0.006))
+                        barge_th = max(0.016, min(0.045, noise_floor * 2.5 + 0.006))
 
                     if rms >= barge_th:
                         barge_hits += 2 if rms >= barge_th * 1.45 else 1
@@ -1287,6 +1373,7 @@ class VoiceLiveGateway:
             channels=CHANNELS,
             dtype="int16",
             blocksize=INPUT_CHUNK_FRAMES,
+            latency="high",
             device=self.input_device,
             callback=mic_callback,
         )

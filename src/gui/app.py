@@ -461,8 +461,9 @@ class JarvisDesktopState:
         if self.voice_task and not self.voice_task.done():
             try:
                 await asyncio.wait_for(self.voice_task, timeout=3.0)
-            except asyncio.TimeoutError:
-                self.voice_task.cancel()
+            except (asyncio.TimeoutError, asyncio.CancelledError):
+                if not self.voice_task.done():
+                    self.voice_task.cancel()
         self.voice_state = "idle"
         await self.broadcast({"type": "voice_state", "state": "idle"})
         return {"ok": True, "state": "idle", "message": "已关闭麦克风对话"}
