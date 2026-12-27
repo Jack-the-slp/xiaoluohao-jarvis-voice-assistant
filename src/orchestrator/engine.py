@@ -5,16 +5,19 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from src.actions.executor import JarvisActionExecutor
 from src.common.chat_history import load_recent_qa_turns
-from src.common.config import PROJECT_ROOT, load_settings, resolve_path
+from src.common.config import PROJECT_ROOT, is_valid_api_key, refresh_env, resolve_path, save_env_updates
 from src.common.memory_store import append_memory_fact, build_memory_prompt_block
 from src.common.observability import TraceContext
-from src.common.privacy import redact_pii
+from src.common.privacy import redact_payload, redact_pii
 from src.common.usage_tracker import usage_tracker
 from src.data_pipeline.universal_importer import (
     SUPPORTED_EXTS,
@@ -31,22 +34,33 @@ class JarvisOrchestrator:
         actions: JarvisActionExecutor | None = None,
     ) -> None:
         self.router = router
-        self.actions = actions or JarvisActionExecutor(PROJECT_ROOT)
+        self.base_root = router.root_dir or PROJECT_ROOT
+        self.actions = actions or JarvisActionExecutor(self.base_root)
         self.settings = router.settings
-        self.hot_context_path = resolve_path(self.settings["paths"]["hot_context_file"])
+        self.hot_context_path = resolve_path(self.settings["paths"]["hot_context_file"], self.base_root)
+        self._turns_lock = threading.Lock()
+        self._history_generation = 0
         self._last_turn: dict[str, Any] | None = None
-        self._recent_turns: list[dict[str, str]] = load_recent_qa_turns(6)
+        self._recent_turns: list[dict[str, str]] = [] if router.root_dir is not None else load_recent_qa_turns(6)
 
     def clear_conversation_memory(self) -> None:
-        self._last_turn = None
-        self._recent_turns = []
+        with self._turns_lock:
+            self._history_generation += 1
+            self._last_turn = None
+            self._recent_turns = []
 
-    def _build_recent_turns_block(self, max_chars: int = 2400) -> str:
-        if not self._recent_turns:
+    def conversation_snapshot(self) -> tuple[int, dict[str, Any] | None, list[dict[str, str]]]:
+        # 每轮发布后不再修改其中的字典，锁内只取快照，不阻塞耗时的检索或推理。
+        with self._turns_lock:
+            return self._history_generation, self._last_turn, list(self._recent_turns[-6:])
+
+    @staticmethod
+    def _build_recent_turns_block(recent_snapshot: list[dict[str, str]], max_chars: int = 2400) -> str:
+        if not recent_snapshot:
             return ""
         lines: list[str] = []
         total_len = 0
-        for turn in reversed(self._recent_turns[-6:]):
+        for turn in reversed(recent_snapshot):
             q = str(turn.get("query") or "").strip()[:200]
             a = str(turn.get("answer") or "").strip()[:350]
             if not q and not a:
@@ -84,37 +98,49 @@ class JarvisOrchestrator:
         )
 
     def _load_hot_context(self, query: str = "") -> str:
-        memory_block = build_memory_prompt_block(query=query, include_recent_dialogue=False)
+        memory_block = (
+            ""
+            if self.router.root_dir is not None
+            else build_memory_prompt_block(
+                query=query,
+                include_recent_dialogue=False,
+                redact_enabled=self.router.redact_enabled,
+            )
+        )
         if not self.hot_context_path.exists():
             return memory_block
-        text = self.hot_context_path.read_text(encoding="utf-8")
+        text = self.hot_context_path.read_text(encoding="utf-8", errors="replace")
         return memory_block + "\n" + redact_pii(text, enabled=self.router.redact_enabled)
 
     def _refresh_env(self) -> None:
         """热读取 .env（界面保存 GEMINI_API_KEY 后无需重启进程即可生效）。"""
-        env_path = PROJECT_ROOT / ".env"
-        if not env_path.exists():
-            return
-        try:
-            for line in env_path.read_text(encoding="utf-8").splitlines():
-                line = line.strip()
-                if not line or line.startswith("#") or "=" not in line:
-                    continue
-                k, v = line.split("=", 1)
-                k = k.strip()
-                v = v.strip().strip('"').strip("'")
-                if k and v:
-                    os.environ[k] = v
-        except Exception:
-            pass
+        if self.router.root_dir is None:
+            refresh_env(self.base_root)
 
-    def _try_direct_action(self, query: str) -> dict[str, Any] | None:
+    @property
+    def offline_mode(self) -> bool:
+        return str(self.settings["app"]["privacy_mode"]).strip().lower() == "offline"
+
+    @staticmethod
+    def _is_interrogative_query(q: str) -> bool:
+        """判断是否为知识提问/排查疑问句，避免非锚定关键词误触发文件生成或设置篡改。"""
+        if "?" in q or "？" in q:
+            return True
+        return bool(
+            re.search(
+                r"(?:为什么|为何|怎么|如何|之前|上次|刚才|哪里|哪儿|报错|失败|什么意思|什么配色|有哪些|是不是|能不能讲)",
+                q,
+            )
+        )
+
+    def _try_direct_action(self, query: str, *, offline: bool = False) -> dict[str, Any] | None:
         """识别明确指令型日常动作（记待办、搜网页、打开网页/软件、记笔记、整理文件夹）。"""
         q = query.strip()
+        is_question = self._is_interrogative_query(q)
 
         # 0) 写入长期记忆（记住：... / 以后叫我...）
         m_mem = re.match(r"^(?:请)?(?:帮我)?(?:记住|记一下|牢记|以后叫我|以后称呼我)[:：,，\s]*(.+)$", q)
-        if m_mem:
+        if m_mem and not q.endswith(("?", "？")):
             fact = m_mem.group(1).strip()
             if q.startswith(("以后叫我", "以后称呼我")):
                 fact = f"用户希望以后称呼为：{fact}"
@@ -126,12 +152,19 @@ class JarvisOrchestrator:
             r"^(?:以后你叫|你以后叫|给你改名叫|把你名字改成|改名叫|给自己改名叫)[:：\s]*([\u4e00-\u9fffA-Za-z0-9_\-·]{1,20})$",
             q,
         )
-        if m_rename:
+        if m_rename and not is_question and not q.endswith(("吗", "呢")):
             new_name = m_rename.group(1).strip()
             res = self.update_assistant_persona(name=new_name)
             return {"kind": "persona", "action_result": res, "answer": res.get("message", f"好的，以后我就叫 {new_name}。")}
 
-        m_avatar = re.search(r"(?:把你(?:的)?形象|把形象|换个?形象|形象换成|切换(?:为|成))(?:换成|改成|设为|为|成)?\s*(男生|男性|男的|帅哥|女生|女性|女的|美女|钢铁侠)", q)
+        m_avatar = (
+            None
+            if is_question
+            else re.match(
+                r"^(?:请)?(?:帮我)?(?:把你(?:的)?形象|把形象|换个?形象|形象换成|切换形象(?:为|成)?)(?:换成|改成|设为|为|成)?\s*(男生|男性|男的|帅哥|女生|女性|女的|美女|钢铁侠)\s*[。！!]?$",
+                q,
+            )
+        )
         if m_avatar:
             raw_av = m_avatar.group(1)
             av = "male" if raw_av in ("男生", "男性", "男的", "帅哥") else ("female" if raw_av in ("女生", "女性", "女的", "美女") else "ironman")
@@ -185,7 +218,7 @@ class JarvisOrchestrator:
             q,
             re.IGNORECASE,
         )
-        if m_voice:
+        if m_voice and not is_question and not q.endswith(("吗", "呢")):
             raw_v = m_voice.group(1).strip()
             low_v = raw_v.lower()
             valid_voices = {"auto", "Charon", "Fenrir", "Puck", "Kore", "Aoede"}
@@ -228,11 +261,18 @@ class JarvisOrchestrator:
             res = {"ok": True, "headset_mode": enabled, "message": f"已{state_txt}耳机模式。"}
             return {"kind": "persona", "action_result": res, "answer": res["message"]}
 
-        # 0.6) 直接生成独立 HTML 页面并保存/预览
-        m_html = re.search(r"(?:帮我|请)?(?:做|写|生成|创建)(?:一个|份|张)?(.{1,60}?)的?\s*(?:html|HTML)\s*(?:页面|网页|文件|卡片)?", q)
+        # 0.6) 直接生成独立 HTML 页面并保存/预览（必须为明确首尾指令且非疑问句）
+        m_html = (
+            None
+            if is_question
+            else re.match(
+                r"^(?:请)?(?:帮我)?(?:做|写|生成|创建|制作)(?:一个|一份|一张)?(.{1,60}?)的?\s*(?:html|HTML)\s*(?:页面|网页|文件|卡片)\s*[。！!]?$",
+                q,
+            )
+        )
         if m_html:
             topic = m_html.group(1).strip(" ，。：:") or "自定义页面"
-            res = self.generate_html_page(title=topic, requirement=q, open_in_browser=True)
+            res = self.generate_html_page(title=topic, requirement=q, open_in_browser=True, offline=offline)
             if res.get("ok"):
                 return {
                     "kind": "html_page",
@@ -261,7 +301,9 @@ class JarvisOrchestrator:
         # 3) 搜索网页
         m_web = re.match(r"^(?:帮我)?(?:上网|去网上|搜索网页|百度一下|必应搜索|搜一下网页|网上搜一下?)[:：\s]*(.+)$", q)
         if m_web:
-            kw = m_web.group(1).strip()
+            if offline:
+                return {"kind": "web_search", "action_result": {"ok": False}, "answer": "离线模式下已停用联网搜索。"}
+            kw = redact_pii(m_web.group(1).strip(), enabled=self.router.redact_enabled)
             res = self.actions.search_web(kw, open_in_browser=False)
             if res.get("results"):
                 lines = [f"- {r['title']}：{r['snippet'][:80]}" for r in res["results"][:4]]
@@ -272,8 +314,10 @@ class JarvisOrchestrator:
 
         # 4) 打开网站 / 软件 / 文件夹
         m_open = re.match(r"^(?:帮我)?打开[:：\s]*(.+)$", q)
-        if m_open:
+        if m_open and not is_question:
             target = m_open.group(1).strip()
+            if offline and (target.lower().startswith(("http://", "https://", "//", "\\\\")) or not Path(target).is_absolute()):
+                return {"kind": "open", "action_result": {"ok": False}, "answer": "离线模式下仅允许打开本机绝对路径。"}
             res = self.actions.open_target(target)
             if res.get("ok"):
                 return {"kind": "open", "action_result": res, "answer": res.get("message", f"已打开 {target}")}
@@ -320,9 +364,10 @@ class JarvisOrchestrator:
             }
 
         # 8) Echo 自主导入待导入目录或指定本机目录
-        if re.search(r"(?:扫描|导入).{0,6}(?:待导入|新资料|微信待导入)", q):
+        if not is_question and re.match(r"^(?:请)?(?:帮我)?(?:一键)?(?:扫描|导入).{0,8}(?:待导入|新资料|微信待导入)\s*[。！!]?$", q):
             mock_mode = os.getenv("JARVIS_RETRIEVAL_MODE", "fast") != "cuda"
             res = scan_all_inboxes(mock_models=mock_mode, force=False)
+            self.router.invalidate_caches()
             chunks = (res.get("rebalance_stats") or {}).get("indexed_chunks")
             ans = (
                 f"已完成全部待导入目录扫描：新导入 {res['imported_files']} 个文件（{res['total_records']} 段，跳过已导入 {res['skipped_files']} 个）"
@@ -330,12 +375,20 @@ class JarvisOrchestrator:
             )
             return {"kind": "kb_import", "action_result": res, "answer": ans}
 
-        m_imp = re.search(r"(?:导入|导进|同步).{0,10}([A-Za-z]:\\[^\s，。]+)|([A-Za-z]:\\[^\s，。]+).{0,10}(?:导入|导进|切块)", q)
+        m_imp = (
+            None
+            if is_question
+            else re.match(
+                r"^(?:请)?(?:帮我)?(?:把\s*)?(?:(?:导入|导进|同步)\s*([A-Za-z]:\\[^\s，。？?]+)|([A-Za-z]:\\[^\s，。？?]+)\s*.{0,10}(?:导入|导进|切块))(?:到知识库|进知识库)?\s*[。！!]?$",
+                q,
+            )
+        )
         if m_imp:
             folder_str = (m_imp.group(1) or m_imp.group(2) or "").strip()
             target_sid = "wechat" if "微信" in q else "qa_group" if "群" in q else "ai_chats" if ("AI" in q or "对话" in q) else "transcripts" if ("录音" in q or "笔记" in q) else "articles"
             mock_mode = os.getenv("JARVIS_RETRIEVAL_MODE", "fast") != "cuda"
             res = import_directory_to_source(Path(folder_str), source_id=target_sid, mock_models=mock_mode, force=False, rebalance=True)
+            self.router.invalidate_caches()
             if not res.get("ok"):
                 return {"kind": "kb_import", "action_result": res, "answer": res.get("error", "导入失败")}
             chunks = (res.get("rebalance_stats") or {}).get("indexed_chunks")
@@ -375,12 +428,20 @@ class JarvisOrchestrator:
         allow_actions: bool = True,
         allow_web_fallback: bool = True,
     ) -> dict[str, Any]:
-        self._refresh_env()
-        trace = TraceContext(query=query)
+        if not mock_llm:
+            self._refresh_env()
+        is_offline = bool(offline) or self.offline_mode
+        redact = self.router.redact_enabled
+        trace = TraceContext(query=redact_pii(query, enabled=redact))
+        generation, previous, recent = self.conversation_snapshot()
+        scope = (source_id, speaker, date_from, date_to)
+        if previous and previous.get("scope") != scope:
+            previous = None
+            recent = []
 
         # 若命中明确日常动作指令，优先执行并返回结构化结果
-        if allow_actions and not source_id:
-            act = self._try_direct_action(query)
+        if allow_actions and not source_id and not mock_llm and self.router.root_dir is None:
+            act = self._try_direct_action(query, offline=is_offline)
             if act is not None:
                 log_path = self.router.logger.write(trace)
                 return {
@@ -393,8 +454,9 @@ class JarvisOrchestrator:
                     "log_file": str(log_path),
                 }
 
-        privacy_mode = "offline" if offline else self.settings["app"]["privacy_mode"]
-        hot_ctx = self._load_hot_context(query=query)
+        # 指定范围时不向模型附带全库热快照和其他来源的近期对话。
+        scoped = any(scope)
+        hot_ctx = "" if scoped or mock_llm else self._load_hot_context(query=query)
 
         # 确定本次实际生效的回复模式（概要模式 / 详细模式；概要下追问“第X点/详细说说”自动升档详细模式）
         configured_mode = (os.getenv("JARVIS_REPLY_MODE", "summary").strip().lower() or "summary")
@@ -406,9 +468,9 @@ class JarvisOrchestrator:
         # 若为追问上一轮概要的某一点（如“第2点详细讲讲”），自动拼接上一轮问题做检索，避免检索词太短漏查
         retrieval_query = query
         prev_ctx_block = ""
-        if is_expand and self._last_turn:
-            prev_q = str(self._last_turn.get("query") or "")
-            prev_a = str(self._last_turn.get("answer") or "")
+        if is_expand and previous:
+            prev_q = str(previous.get("query") or "")
+            prev_a = str(previous.get("answer") or "")
             if prev_q and len(query) <= 30:
                 retrieval_query = f"{prev_q} {query}"
             if prev_a:
@@ -449,8 +511,8 @@ class JarvisOrchestrator:
         if strong_evidence:
             evidence = strong_evidence
         # 若追问某一点时本轮检索未命中但上一轮已有已核验原书证据，复用上一轮证据做深度展开
-        if not evidence and is_expand and self._last_turn and self._last_turn.get("evidence"):
-            evidence = list(self._last_turn["evidence"])
+        if not evidence and is_expand and previous and previous.get("evidence"):
+            evidence = list(previous["evidence"])
 
         # 若没有任何命中，或最高相关分过低（明显属于库外问题），则自动联网检索公开网页作为补充
         top_score = float(evidence[0].get("rerank_score", 0.0)) if evidence else 0.0
@@ -458,8 +520,8 @@ class JarvisOrchestrator:
         used_web_fallback = False
         web_results: list[dict[str, str]] = []
         web_evidence_for_llm: list[dict[str, Any]] = []
-        if (not evidence or top_score < 0.28) and allow_web_fallback and auto_web_fallback and privacy_mode != "offline":
-            web_res = self.actions.search_web(retrieval_query, open_in_browser=False, max_results=5)
+        if (not evidence or top_score < 0.28) and allow_web_fallback and auto_web_fallback and not (is_offline or mock_llm or scoped):
+            web_res = self.actions.search_web(redact_pii(retrieval_query, enabled=redact), open_in_browser=False, max_results=5)
             web_results = list(web_res.get("results") or [])
             if web_results:
                 used_web_fallback = True
@@ -474,7 +536,7 @@ class JarvisOrchestrator:
                     )
 
         style_directive = self._build_style_directive(configured_mode, is_expand)
-        recent_block = self._build_recent_turns_block() if not (is_expand and prev_ctx_block) else ""
+        recent_block = "" if scoped or prev_ctx_block else self._build_recent_turns_block(recent)
         llm_evidence = web_evidence_for_llm if used_web_fallback else evidence
         base_prompt_prefix = style_directive + prev_ctx_block + recent_block
         if used_web_fallback:
@@ -485,17 +547,31 @@ class JarvisOrchestrator:
         else:
             llm_query = f"{base_prompt_prefix}\n用户问题：{query}"
 
+        # 同步最终保留的出处，避免弱证据被网络结果替换后仍显示本地引用。
+        trace.verified_citations = [e["citation"] for e in evidence]
+        if not is_offline and not mock_llm and redact:
+            llm_query = redact_pii(llm_query)
+            llm_evidence = redact_payload(llm_evidence)
         t_llm = time.perf_counter()
-        api_key = os.getenv("GEMINI_API_KEY", "").strip()
-        or_key = os.getenv("OPENROUTER_API_KEY", "").strip()
+        raw_api_key = os.getenv("GEMINI_API_KEY", "").strip()
+        api_key = raw_api_key if is_valid_api_key(raw_api_key) else ""
+        raw_or_key = os.getenv("OPENROUTER_API_KEY", "").strip()
+        or_key = raw_or_key if is_valid_api_key(raw_or_key) else ""
         custom_url = os.getenv("CUSTOM_OPENAI_BASE_URL", "").strip()
-        custom_key = os.getenv("CUSTOM_OPENAI_API_KEY", "").strip()
+        raw_custom_key = os.getenv("CUSTOM_OPENAI_API_KEY", "").strip()
+        custom_key = raw_custom_key if is_valid_api_key(raw_custom_key) else ""
         text_provider = os.getenv("JARVIS_TEXT_PROVIDER", "gemini").strip().lower()
+
+        provider_warning = ""
+        if text_provider == "openrouter" and not or_key:
+            provider_warning = "（提示：当前选中的 OpenRouter 通道尚未填写有效 API Key，已临时回退至可用通道或本地回源结果）\n"
+        elif text_provider == "custom" and not custom_url:
+            provider_warning = "（提示：当前选中的自定义接口尚未填写 Base URL，已临时回退至可用通道或本地回源结果）\n"
         use_openrouter = (text_provider == "openrouter" and bool(or_key))
         use_magpie = (text_provider == "magpie")
         use_custom = (text_provider == "custom" and bool(custom_url))
         effective_mock = mock_llm or (
-            privacy_mode != "offline" and not api_key and not use_openrouter and not use_magpie and not use_custom
+            not is_offline and not api_key and not use_openrouter and not use_magpie and not use_custom
         )
 
         if effective_mock:
@@ -505,17 +581,18 @@ class JarvisOrchestrator:
                     for e in evidence[:3]
                 ]
                 prefix = (
-                    "已根据本地 Chunk 混合检索与原文回源校验整理出以下记录"
+                    provider_warning
+                    + "已根据本地 Chunk 混合检索与原文回源校验整理出以下记录"
                     + ("（当前未配置可用的 API Key，已直接呈现精准回源原文）" if (not mock_llm and not api_key and not use_openrouter and not use_magpie) else "")
                     + "：\n"
                 )
                 answer_text = prefix + "\n".join(lines)
             elif used_web_fallback:
                 lines = [f"- {w.get('title','')}：{w.get('snippet','')[:100]}" for w in web_results[:4]]
-                answer_text = "本地知识库未命中，以下来自网络检索补充：\n" + "\n".join(lines)
+                answer_text = provider_warning + "本地知识库未命中，以下来自网络检索补充：\n" + "\n".join(lines)
             else:
-                answer_text = "在当前个人知识库中暂未检索到匹配的回源记录，你可以先导入相关资料或换个关键词试试。"
-        elif privacy_mode == "offline":
+                answer_text = provider_warning + "在当前个人知识库中暂未检索到匹配的回源记录，你可以先导入相关资料或换个关键词试试。"
+        elif is_offline:
             answer_text = self._call_ollama_gemma4(llm_query, hot_ctx, llm_evidence)
         elif use_custom:
             answer_text = self._call_custom_openai_api(llm_query, hot_ctx, llm_evidence, custom_url, custom_key)
@@ -524,20 +601,24 @@ class JarvisOrchestrator:
         elif use_openrouter:
             answer_text = self._call_openrouter_api(llm_query, hot_ctx, llm_evidence, or_key)
         else:
-            answer_text = self._call_gemini_api(llm_query, hot_ctx, llm_evidence, use_deep_model)
+            answer_text = provider_warning + self._call_gemini_api(llm_query, hot_ctx, llm_evidence, use_deep_model)
 
         trace.mark_stage("reasoning_llm", time.perf_counter() - t_llm)
         log_path = self.router.logger.write(trace)
 
-        self._last_turn = {
-            "query": query if not is_expand else (self._last_turn.get("query", query) if self._last_turn else query),
-            "answer": answer_text,
-            "evidence": evidence,
-            "mode": effective_mode,
-        }
-        self._recent_turns.append({"query": query[:240], "answer": answer_text[:600]})
-        if len(self._recent_turns) > 6:
-            self._recent_turns = self._recent_turns[-6:]
+        with self._turns_lock:
+            if generation == self._history_generation:
+                if self._last_turn and self._last_turn.get("scope") != scope:
+                    self._recent_turns.clear()
+                self._last_turn = {
+                    "query": previous["query"] if is_expand and previous else query,
+                    "answer": answer_text,
+                    "evidence": evidence,
+                    "mode": effective_mode,
+                    "scope": scope,
+                }
+                self._recent_turns.append({"query": query[:240], "answer": answer_text[:600]})
+                self._recent_turns = self._recent_turns[-6:]
 
         return {
             "request_id": trace.request_id,
@@ -613,30 +694,14 @@ class JarvisOrchestrator:
                 lines = [f"「{e['citation']}」{e['text']}" for e in evidence[:3]]
                 return f"（Magpie 网关暂不可用：{str(exc)[:100]}，已直接呈现本地回源原文）\n" + "\n".join(lines)
             raise RuntimeError(f"Magpie 调用失败：{exc}")
-        return ""
+        if evidence:
+            lines = [f"「{e['citation']}」{e['text']}" for e in evidence[:3]]
+            return "（Magpie 模型返回内容为空，已直接呈现本地回源原文）\n" + "\n".join(lines)
+        return "（Magpie 模型未返回有效文字内容，请检查模型状态或切换推理通道。）"
 
     def _save_env_updates(self, updates: dict[str, str]) -> None:
-        """增量更新 .env 与当前进程环境变量。"""
-        clean = {k: str(v).strip() for k, v in updates.items() if v is not None}
-        if not clean:
-            return
-        env_path = PROJECT_ROOT / ".env"
-        lines = env_path.read_text(encoding="utf-8").splitlines() if env_path.exists() else []
-        rem = dict(clean)
-        out: list[str] = []
-        for line in lines:
-            s = line.strip()
-            if s and not s.startswith("#") and "=" in s:
-                k = s.split("=", 1)[0].strip()
-                if k in rem:
-                    out.append(f"{k}={rem.pop(k)}")
-                    continue
-            out.append(line)
-        for k, v in rem.items():
-            out.append(f"{k}={v}")
-        env_path.write_text("\n".join(out) + "\n", encoding="utf-8")
-        for k, v in clean.items():
-            os.environ[k] = v
+        """线程安全且原子地增量更新 .env 与当前进程环境变量。"""
+        save_env_updates(updates, root=self.base_root)
 
     def update_assistant_persona(self, name: str | None = None, avatar: str | None = None) -> dict[str, Any]:
         """更新助手名字与形象（male / female / ironman），写入 .env 并立即生效。"""
@@ -650,8 +715,8 @@ class JarvisOrchestrator:
         if updates:
             self._save_env_updates(updates)
 
-        cur_name = os.getenv("JARVIS_ASSISTANT_NAME", "Echo").strip() or "Echo"
-        cur_av = os.getenv("JARVIS_ASSISTANT_AVATAR", "male").strip().lower() or "male"
+        cur_name = os.getenv("JARVIS_ASSISTANT_NAME", "小螺号-贾维斯").strip() or "小螺号-贾维斯"
+        cur_av = os.getenv("JARVIS_ASSISTANT_AVATAR", "ironman").strip().lower() or "ironman"
         av_label = {"male": "男生形象", "female": "女生形象", "ironman": "钢铁侠面罩"}.get(cur_av, cur_av)
         return {
             "ok": True,
@@ -660,7 +725,7 @@ class JarvisOrchestrator:
             "message": f"已更新：当前助手名称为「{cur_name}」，形象为「{av_label}」。",
         }
 
-    def generate_html_page(self, title: str, requirement: str, open_in_browser: bool = True) -> dict[str, Any]:
+    def generate_html_page(self, title: str, requirement: str, open_in_browser: bool = True, *, offline: bool = False) -> dict[str, Any]:
         """调用当前文字推理通道生成完整单文件 HTML 页面，保存到 data/exports/ 并可选在浏览器打开。"""
         self._refresh_env()
         safe_title = (title or "自定义页面").strip()[:40]
@@ -673,14 +738,22 @@ class JarvisOrchestrator:
             f"页面标题：{safe_title}\n"
             f"具体需求：{requirement}\n"
         )
-        api_key = os.getenv("GEMINI_API_KEY", "").strip()
-        or_key = os.getenv("OPENROUTER_API_KEY", "").strip()
+        raw_api_key = os.getenv("GEMINI_API_KEY", "").strip()
+        api_key = raw_api_key if is_valid_api_key(raw_api_key) else ""
+        raw_or_key = os.getenv("OPENROUTER_API_KEY", "").strip()
+        or_key = raw_or_key if is_valid_api_key(raw_or_key) else ""
         custom_url = os.getenv("CUSTOM_OPENAI_BASE_URL", "").strip()
-        custom_key = os.getenv("CUSTOM_OPENAI_API_KEY", "").strip()
+        raw_custom_key = os.getenv("CUSTOM_OPENAI_API_KEY", "").strip()
+        custom_key = raw_custom_key if is_valid_api_key(raw_custom_key) else ""
         text_provider = os.getenv("JARVIS_TEXT_PROVIDER", "gemini").strip().lower()
 
+        local_only = offline or self.offline_mode
+        if not local_only:
+            prompt = redact_pii(prompt, enabled=self.router.redact_enabled)
         try:
-            if text_provider == "custom" and custom_url:
+            if local_only:
+                raw = self._call_ollama_gemma4(prompt, "", [])
+            elif text_provider == "custom" and custom_url:
                 raw = self._call_custom_openai_api(prompt, "", [], custom_url, custom_key)
             elif text_provider == "magpie":
                 raw = self._call_magpie_api(prompt, "", [])
@@ -708,15 +781,15 @@ class JarvisOrchestrator:
                 f"<body><div class='card'><h1>{_html.escape(safe_title)}</h1><div>{body_txt}</div></div></body></html>"
             )
 
-        export_dir = PROJECT_ROOT / "data" / "exports"
+        export_dir = self.base_root / "data" / "exports"
         export_dir.mkdir(parents=True, exist_ok=True)
         stamp = time.strftime("%Y%m%d_%H%M%S")
         slug = re.sub(r"[^A-Za-z0-9_\u4e00-\u9fff-]+", "_", safe_title)[:28] or "page"
-        filename = f"{stamp}_{slug}.html"
+        filename = f"{stamp}_{slug}_{uuid.uuid4().hex[:8]}.html"
         out_path = export_dir / filename
         out_path.write_text(html_code, encoding="utf-8")
 
-        if open_in_browser:
+        if open_in_browser and self.router.root_dir is None:
             try:
                 self.actions.open_target(str(out_path))
             except Exception:
@@ -789,7 +862,10 @@ class JarvisOrchestrator:
                 lines = [f"「{e['citation']}」{e['text']}" for e in evidence[:3]]
                 return f"（自定义接口暂不可用：{str(exc)[:100]}，已直接呈现本地回源原文）\n" + "\n".join(lines)
             raise RuntimeError(f"自定义 OpenAI 接口调用失败：{exc}")
-        return ""
+        if evidence:
+            lines = [f"「{e['citation']}」{e['text']}" for e in evidence[:3]]
+            return "（自定义接口返回内容为空，已直接呈现本地回源原文）\n" + "\n".join(lines)
+        return "（自定义接口未返回有效文字内容，请检查模型配置。）"
 
     def _call_openrouter_api(
         self,
@@ -854,7 +930,10 @@ class JarvisOrchestrator:
                 lines = [f"「{e['citation']}」{e['text']}" for e in evidence[:3]]
                 return f"（OpenRouter 调用暂不可用：{str(exc)[:100]}，已直接呈现本地回源原文）\n" + "\n".join(lines)
             raise RuntimeError(f"OpenRouter 调用失败：{exc}")
-        return ""
+        if evidence:
+            lines = [f"「{e['citation']}」{e['text']}" for e in evidence[:3]]
+            return "（OpenRouter 模型返回内容为空，已直接呈现本地回源原文）\n" + "\n".join(lines)
+        return "（OpenRouter 模型未返回有效文字内容，请检查模型状态。）"
 
     def _call_gemini_api(
         self,
@@ -866,11 +945,10 @@ class JarvisOrchestrator:
         from google import genai
         from google.genai import types
 
-        api_key = os.getenv("GEMINI_API_KEY")
-        if not api_key:
-            raise RuntimeError("未配置 GEMINI_API_KEY。")
+        api_key = (os.getenv("GEMINI_API_KEY") or "").strip()
+        if not is_valid_api_key(api_key):
+            raise RuntimeError("未配置有效的 GEMINI_API_KEY。")
 
-        models_cfg = self.settings["models"]["reasoning"]
         primary = os.getenv("JARVIS_REASONING_MODEL", "").strip() or (
             "gemini-4-helium" if use_deep_model else "gemini-3.5-flash-lite"
         )
@@ -885,42 +963,45 @@ class JarvisOrchestrator:
                 ]
             )
         )
-        client = genai.Client(api_key=api_key, http_options={"api_version": "v1beta"})
 
         system_instruction = self._build_system_instruction(hot_ctx, max_ctx_chars=0)
         evidence_block = json.dumps(evidence, ensure_ascii=False, indent=2)
         user_prompt = f"用户问题：{query}\n\n本地检索并回源校验后的证据：\n{evidence_block}"
 
         last_err: Exception | None = None
-        for model_id in candidates:
-            try:
-                resp = client.models.generate_content(
-                    model=model_id,
-                    contents=user_prompt,
-                    config=types.GenerateContentConfig(
-                        system_instruction=system_instruction,
-                    ),
-                )
-                if resp.text:
-                    um = getattr(resp, "usage_metadata", None)
-                    usage_tracker.record_text_call(
+        fatal_auth_tokens = ("API_KEY_INVALID", "API_KEY_EXPIRED", "PERMISSION_DENIED", "401", "403")
+        with genai.Client(api_key=api_key, http_options={"api_version": "v1beta", "timeout": 45000}) as client:
+            for model_id in candidates:
+                try:
+                    resp = client.models.generate_content(
                         model=model_id,
-                        prompt_tokens=int(getattr(um, "prompt_token_count", 0) or 0) if um else 0,
-                        output_tokens=int(getattr(um, "candidates_token_count", 0) or 0) if um else 0,
-                        cached_tokens=int(getattr(um, "cached_content_token_count", 0) or 0) if um else 0,
-                        total_tokens=int(getattr(um, "total_token_count", 0) or 0) if um else 0,
-                        note=query,
+                        contents=user_prompt,
+                        config=types.GenerateContentConfig(
+                            system_instruction=system_instruction,
+                        ),
                     )
-                    return resp.text
-            except Exception as exc:
-                last_err = exc
-                continue
+                    if resp.text:
+                        um = getattr(resp, "usage_metadata", None)
+                        usage_tracker.record_text_call(
+                            model=model_id,
+                            prompt_tokens=int(getattr(um, "prompt_token_count", 0) or 0) if um else 0,
+                            output_tokens=int(getattr(um, "candidates_token_count", 0) or 0) if um else 0,
+                            cached_tokens=int(getattr(um, "cached_content_token_count", 0) or 0) if um else 0,
+                            total_tokens=int(getattr(um, "total_token_count", 0) or 0) if um else 0,
+                            note=query,
+                        )
+                        return resp.text
+                except Exception as exc:
+                    last_err = exc
+                    if any(tok in str(exc).upper() for tok in fatal_auth_tokens):
+                        break
+                    continue
 
         # 若全部云端模型暂不可用，优雅降级直接返回本地回源核验原文（不报 500 崩溃）
         if evidence:
             lines = [f"「{e['citation']}」{e['text']}" for e in evidence[:3]]
             return "（云端模型暂忙，已直接为你返回本地回源校验原文）\n" + "\n".join(lines)
-        raise RuntimeError(f"云端模型暂不可用：{last_err}")
+        raise RuntimeError("云端模型暂不可用，请检查密钥、模型名称和配额。") from last_err
 
     def _call_ollama_gemma4(
         self,
@@ -932,17 +1013,35 @@ class JarvisOrchestrator:
         import httpx
 
         self.router.reranker.unload()
-        base_url = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434")
+        base_url = os.getenv("OLLAMA_BASE_URL", "").strip() or "http://127.0.0.1:11434"
+        try:
+            endpoint = urlparse(base_url)
+            if endpoint.scheme not in ("http", "https") or endpoint.hostname not in ("localhost", "127.0.0.1", "::1"):
+                return "离线模式仅支持本机 Ollama 地址，请检查 OLLAMA_BASE_URL。"
+        except ValueError:
+            return "Ollama 地址格式无效，请检查 OLLAMA_BASE_URL。"
         model_id = self.settings["models"]["reasoning"]["offline_fallback"]
         prompt = (
             f"热上下文（截取）：\n{hot_ctx[:4000]}\n\n"
             f"本地证据：\n{json.dumps(evidence, ensure_ascii=False)}\n\n"
             f"请用简短中文回答并标注出处：{query}"
         )
-        r = httpx.post(
-            f"{base_url}/api/generate",
-            json={"model": model_id, "prompt": prompt, "stream": False, "keep_alive": 0},
-            timeout=120.0,
-        )
-        r.raise_for_status()
-        return r.json().get("response", "")
+        try:
+            r = httpx.post(
+                f"{base_url.rstrip('/')}/api/generate",
+                json={"model": model_id, "prompt": prompt, "stream": False, "keep_alive": 0},
+                timeout=120.0, trust_env=False,
+            )
+            r.raise_for_status()
+            txt = str(r.json().get("response") or "").strip()
+            if txt:
+                return txt
+        except Exception as exc:
+            if evidence:
+                lines = [f"「{e['citation']}」{e['text']}" for e in evidence[:3]]
+                return f"（本地离线 Ollama 服务未就绪：{str(exc)[:100]}，已直接呈现本地回源原文）\n" + "\n".join(lines)
+            return f"本地离线推理服务（Ollama: {base_url}）暂未启动或模型 `{model_id}` 未拉取：{exc}"
+        if evidence:
+            lines = [f"「{e['citation']}」{e['text']}" for e in evidence[:3]]
+            return "（本地离线模型返回为空，已直接呈现本地回源原文）\n" + "\n".join(lines)
+        return "本地离线模型未返回有效回答。"

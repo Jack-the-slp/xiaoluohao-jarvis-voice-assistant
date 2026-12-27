@@ -15,7 +15,9 @@ from __future__ import annotations
 import argparse
 import csv
 import hashlib
+import io
 import json
+import os
 import re
 import sys
 from datetime import datetime, timedelta, timezone
@@ -31,7 +33,20 @@ from src.common.config import PROJECT_ROOT, load_settings, load_sources, resolve
 from src.data_pipeline.cleaner import is_noise
 
 TZ_SHANGHAI = timezone(timedelta(hours=8))
-DEFAULT_INBOX_DIR = PROJECT_ROOT.parent / "微信待导入"
+
+
+def _resolve_default_wechat_inbox() -> Path:
+    env_dir = (os.getenv("JARVIS_WECHAT_INBOX_DIR") or "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser().resolve()
+    parent = PROJECT_ROOT.parent.resolve()
+    # 兼容主工作区既有兄弟目录，但绝不越界写到盘符根目录（如 C:\ 或 D:\）
+    if parent != parent.parent and (parent / "微信待导入").exists():
+        return parent / "微信待导入"
+    return PROJECT_ROOT / "data" / "wechat_inbox"
+
+
+DEFAULT_INBOX_DIR = _resolve_default_wechat_inbox()
 MANIFEST_PATH = PROJECT_ROOT / "data" / "wechat_import_manifest.json"
 SUPPORTED_EXTS = {".txt", ".csv", ".json", ".jsonl", ".md"}
 
@@ -54,11 +69,17 @@ def _parse_ts(raw: str, fallback_dt: datetime) -> str:
     if not s:
         return fallback_dt.isoformat(timespec="seconds")
 
-    # Unix 时间戳（秒或毫秒）
+    # Unix 时间戳（秒或毫秒，捕获越界 OSError/OverflowError）
     if re.fullmatch(r"\d{10}(\.\d+)?", s):
-        return datetime.fromtimestamp(float(s), TZ_SHANGHAI).isoformat(timespec="seconds")
+        try:
+            return datetime.fromtimestamp(float(s), TZ_SHANGHAI).isoformat(timespec="seconds")
+        except (ValueError, OSError, OverflowError):
+            return fallback_dt.isoformat(timespec="seconds")
     if re.fullmatch(r"\d{13}", s):
-        return datetime.fromtimestamp(int(s) / 1000.0, TZ_SHANGHAI).isoformat(timespec="seconds")
+        try:
+            return datetime.fromtimestamp(int(s) / 1000.0, TZ_SHANGHAI).isoformat(timespec="seconds")
+        except (ValueError, OSError, OverflowError):
+            return fallback_dt.isoformat(timespec="seconds")
 
     norm = s.replace("/", "-").replace("T", " ").strip()
     # 尝试 ISO
@@ -199,12 +220,24 @@ def _pick_col(row: dict[str, Any], candidates: tuple[str, ...]) -> str:
     return ""
 
 
+def _ensure_csv_field_limit() -> None:
+    target = 16 * 1024 * 1024
+    while target >= 131072:
+        try:
+            if csv.field_size_limit() < target:
+                csv.field_size_limit(target)
+            break
+        except OverflowError:
+            target //= 2
+
+
 def parse_csv(path: Path, default_speaker: str = "微信好友") -> list[dict[str, str]]:
-    text = _read_text_auto(path)
+    _ensure_csv_field_limit()
+    text = _read_text_auto(path).replace("\x00", "")
     fallback_dt = datetime.fromtimestamp(path.stat().st_mtime, TZ_SHANGHAI)
     records: list[dict[str, str]] = []
 
-    reader = csv.DictReader(text.splitlines())
+    reader = csv.DictReader(io.StringIO(text, newline=""))
     for row in reader:
         msg_type = _pick_col(row, ("type", "type_name", "消息类型", "类型")).lower()
         # 跳过明显的纯图片/语音二进制/表情包/系统通知行（文本类型通常为 1 或 text/文本）
@@ -298,7 +331,9 @@ def _load_manifest() -> dict[str, Any]:
 
 def _save_manifest(manifest: dict[str, Any]) -> None:
     MANIFEST_PATH.parent.mkdir(parents=True, exist_ok=True)
-    MANIFEST_PATH.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp_path = MANIFEST_PATH.with_suffix(".json.tmp")
+    tmp_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp_path.replace(MANIFEST_PATH)
 
 
 def import_wechat_folder(
@@ -330,7 +365,7 @@ def import_wechat_folder(
     details: list[dict[str, Any]] = []
 
     for fpath in sorted(inbox.rglob("*")):
-        if not fpath.is_file():
+        if not fpath.resolve().is_relative_to(inbox) or not fpath.is_file():
             continue
         if fpath.name in ("使用说明.txt", "README.txt", "README.md"):
             continue
@@ -338,13 +373,21 @@ def import_wechat_folder(
             continue
 
         scanned_files += 1
-        sha1 = _file_sha1(fpath)
+        try:
+            sha1 = _file_sha1(fpath)
+        except OSError as exc:
+            details.append({"file": fpath.name, "status": "read_error", "error": str(exc)})
+            continue
         if not force and sha1 in imported_map:
             skipped_files += 1
             details.append({"file": fpath.name, "status": "skipped_already_imported"})
             continue
 
-        records = parse_wechat_file(fpath)
+        try:
+            records = parse_wechat_file(fpath)
+        except Exception as exc:
+            details.append({"file": fpath.name, "status": "parse_error", "error": str(exc)})
+            continue
         if not records:
             details.append({"file": fpath.name, "status": "empty_or_unrecognized", "messages": 0})
             continue
@@ -475,15 +518,16 @@ def import_wechat_chat_export_root(
         json_str = str(item.get("json") or "").strip()
         if not json_str:
             continue
-        s_path = Path(json_str)
-        if not s_path.exists():
-            # 容错：若导出目录被移动过，按相对路径回退定位
-            folder_name = str(item.get("folder") or "")
-            cand = root / folder_name / s_path.name
-            if cand.exists():
-                s_path = cand
-            else:
-                continue
+        # 索引可能来自另一台电脑。只读取本次选择的导出目录内的会话。
+        ref = Path(json_str)
+        folder_name = str(item.get("folder") or "")
+        candidates = (root / ref, root / folder_name / ref.name)
+        s_path = next((p for p in candidates if p.is_relative_to(root)
+                       and p.suffix.lower() == ".json" and p.resolve().is_relative_to(root)
+                       and p.is_file()), None)
+        if s_path is None:
+            skipped += 1
+            continue
 
         sha1 = _file_sha1(s_path)
         key = f"wce:{sha1}"

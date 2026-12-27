@@ -46,18 +46,31 @@ def load_history(limit: int = 80) -> list[dict[str, Any]]:
     return items[-lim:]
 
 
-def append_history(role: str, text: str, extra: dict[str, Any] | None = None) -> dict[str, Any]:
+def _history_entry(role: str, text: str, extra: dict[str, Any] | None = None) -> dict[str, Any]:
     clean_text = str(text or "").strip()
     if not clean_text:
         return {}
     clean_role = role if role in ("user", "assistant", "system") else "system"
-    entry: dict[str, Any] = {
+    return {
         "id": uuid.uuid4().hex[:12],
         "ts": datetime.now(TZ_SHANGHAI).strftime("%Y-%m-%d %H:%M:%S"),
         "role": clean_role,
         "text": clean_text,
         "extra": extra if isinstance(extra, dict) else {},
     }
+
+
+def append_turn(query: str, answer: str, extra: dict[str, Any] | None = None) -> None:
+    """一次写入完整问答对，并发请求不会错配。"""
+    entries = [_history_entry("user", query), _history_entry("assistant", answer, extra)]
+    with _lock:
+        _write_all_unlocked(_read_all_unlocked() + [entry for entry in entries if entry])
+
+
+def append_history(role: str, text: str, extra: dict[str, Any] | None = None) -> dict[str, Any]:
+    entry = _history_entry(role, text, extra)
+    if not entry:
+        return {}
     with _lock:
         items = _read_all_unlocked()
         items.append(entry)

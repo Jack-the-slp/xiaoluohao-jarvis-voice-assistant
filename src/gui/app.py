@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
 import json
+import math
 import os
 import re
 import shutil
@@ -12,11 +13,15 @@ import sqlite3
 import subprocess
 import sys
 import time
+import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from starlette.applications import Starlette
+from starlette.middleware import Middleware
+from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import FileResponse, JSONResponse
 from starlette.routing import Route, WebSocketRoute
@@ -28,8 +33,16 @@ if str(ROOT) not in sys.path:
 
 from scripts.daily_rebalance import run_rebalance
 from src.actions.executor import JarvisActionExecutor
-from src.common.chat_history import append_history, clear_history, load_history
-from src.common.config import PROJECT_ROOT, load_settings, load_sources, resolve_path
+from src.common.chat_history import append_turn, clear_history, load_history
+from src.common.config import (
+    PROJECT_ROOT,
+    is_valid_api_key,
+    load_settings,
+    load_sources,
+    resolve_path,
+    save_env_updates,
+)
+from src.data_pipeline.cleaner import normalize_timestamp
 from src.common.memory_store import (
     USER_MEMORY_PATH,
     append_memory_fact,
@@ -73,42 +86,89 @@ def _load_env_map() -> dict[str, str]:
     return data
 
 
-def _save_env_updates(updates: dict[str, str]) -> None:
-    lines: list[str] = []
-    if ENV_FILE.exists():
-        lines = ENV_FILE.read_text(encoding="utf-8").splitlines()
-    else:
-        example = PROJECT_ROOT / ".env.example"
-        if example.exists():
-            lines = example.read_text(encoding="utf-8").splitlines()
-
-    remaining = {k: str(v).strip() for k, v in updates.items() if v is not None}
-    out_lines: list[str] = []
-    for line in lines:
-        stripped = line.strip()
-        if stripped and not stripped.startswith("#") and "=" in stripped:
-            key = stripped.split("=", 1)[0].strip()
-            if key in remaining:
-                out_lines.append(f"{key}={remaining.pop(key)}")
-                continue
-        out_lines.append(line)
-
-    for k, v in remaining.items():
-        out_lines.append(f"{k}={v}")
-
-    ENV_FILE.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
-    for k, v in updates.items():
-        if v is not None:
-            os.environ[k] = str(v).strip()
+def _save_env_updates(updates: dict[str, str | None]) -> None:
+    save_env_updates(updates, root=PROJECT_ROOT)
 
 
 def _mask_key(key: str) -> str:
-    k = key.strip()
-    if not k or k == "your_gemini_api_key_here":
+    k = (key or "").strip()
+    if not is_valid_api_key(k):
         return ""
     if len(k) <= 8:
         return "****"
     return f"{k[:4]}...{k[-4:]}"
+
+
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _is_trusted_local_origin(origin: str, host_header: str) -> bool:
+    """校验 Origin / Host 均属于本机回环地址，阻断外部恶意网页 CSRF 与 CSWSH 劫持。"""
+    try:
+        host = urlparse("//" + host_header.strip())
+        if host.hostname not in _LOOPBACK_HOSTS or host.username is not None or host.path or host.query or host.fragment:
+            return False
+        port = host.port
+        if not origin:
+            return True
+        parsed = urlparse(origin.strip())
+        if parsed.scheme not in ("http", "https") or parsed.username is not None or parsed.path or parsed.query or parsed.fragment:
+            return False
+        default_port = 443 if parsed.scheme == "https" else 80
+        return parsed.hostname == host.hostname and (parsed.port or default_port) == (port or default_port)
+    except ValueError:
+        return False
+
+
+class _LocalOriginCSRFMiddleware(BaseHTTPMiddleware):
+    _MULTIPART_PATHS = frozenset(
+        {
+            "/api/knowledge/upload",
+            "/api/tts/cosyvoice/prompt",
+            "/api/persona/avatar-upload",
+            "/api/recordings/upload",
+        }
+    )
+
+    async def dispatch(self, request: Request, call_next: Any) -> Any:
+        host_hdr = request.headers.get("host", "")
+        origin_hdr = request.headers.get("origin", "")
+        sec_site = (request.headers.get("sec-fetch-site", "") or "").strip().lower()
+
+        if not _is_trusted_local_origin(origin_hdr, host_hdr):
+            return JSONResponse({"ok": False, "error": "拒绝非本机同源请求（Origin/Host 校验未通过）"}, status_code=403)
+
+        if request.method in ("POST", "PUT", "DELETE", "PATCH"):
+            if sec_site == "cross-site":
+                return JSONResponse({"ok": False, "error": "拒绝跨站写请求（Sec-Fetch-Site: cross-site）"}, status_code=403)
+            path = request.url.path
+            if path not in self._MULTIPART_PATHS:
+                clen_raw = request.headers.get("content-length", "0").strip()
+                has_body = clen_raw not in ("", "0") or "transfer-encoding" in request.headers
+                ctype = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+                if has_body and ctype != "application/json":
+                    return JSONResponse(
+                        {"ok": False, "error": "写接口要求 Content-Type: application/json"},
+                        status_code=415,
+                    )
+        return await call_next(request)
+
+
+async def _read_json_dict(request: Request) -> tuple[dict[str, Any] | None, JSONResponse | None]:
+    try:
+        raw = bytearray()
+        async for chunk in request.stream():
+            if len(raw) + len(chunk) > 16 * 1024 * 1024:
+                return None, JSONResponse({"ok": False, "error": "JSON 超过 16MB，请改用文件上传"}, status_code=413)
+            raw.extend(chunk)
+        if not raw or not raw.strip():
+            return {}, None
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            return None, JSONResponse({"ok": False, "error": "JSON 请求体必须为对象"}, status_code=400)
+        return data, None
+    except (ValueError, RecursionError):
+        return None, JSONResponse({"ok": False, "error": "非法 JSON 请求体"}, status_code=400)
 
 
 class JarvisDesktopState:
@@ -139,8 +199,8 @@ class JarvisDesktopState:
         rm = os.getenv("JARVIS_REPLY_MODE", "summary").strip().lower()
         self.reply_mode = rm if rm in ("summary", "detail") else "summary"
         self.assistant_name = os.getenv("JARVIS_ASSISTANT_NAME", "小螺号-贾维斯").strip() or "小螺号-贾维斯"
-        av = os.getenv("JARVIS_ASSISTANT_AVATAR", "male").strip().lower()
-        self.assistant_avatar = av if av in ("male", "female", "ironman") else "male"
+        av = os.getenv("JARVIS_ASSISTANT_AVATAR", "ironman").strip().lower()
+        self.assistant_avatar = av if av in ("male", "female", "ironman") else "ironman"
         te = os.getenv("JARVIS_TTS_ENGINE", "gemini").strip().lower()
         self.tts_engine = te if te in ("kokoro", "cosyvoice2", "windows", "gemini") else "gemini"
         self.kokoro_voice = os.getenv("JARVIS_KOKORO_VOICE", "auto").strip() or "auto"
@@ -156,6 +216,11 @@ class JarvisDesktopState:
 
         self.gateway: VoiceLiveGateway | None = None
         self.voice_task: asyncio.Task[Any] | None = None
+        self._voice_lock = asyncio.Lock()
+        self.history_lock = asyncio.Lock()
+        self.history_generation = 0
+        self._reconnect_task: asyncio.Task[Any] | None = None
+        self._ws_orphan_rec_task: asyncio.Task[Any] | None = None
         self.voice_state: str = "idle"
         self.last_error: str = ""
         self._source_summary_cache: list[dict[str, Any]] | None = None
@@ -195,12 +260,25 @@ class JarvisDesktopState:
         local_tts_manager.set_before_gpu_load_hook(_before_cosyvoice_gpu_load)
 
     def rebuild_router(self) -> None:
+        _, prev_last, prev_turns = self.orchestrator.conversation_snapshot()
         self.router = DBSkillRouter(
             mock_models=(self.retrieval_mode != "cuda"),
             lazy_models=True,
         )
-        self.orchestrator = JarvisOrchestrator(self.router, actions=self.actions)
+        replacement = JarvisOrchestrator(self.router, actions=self.actions)
+        replacement._recent_turns = prev_turns
+        replacement._last_turn = prev_last
+        self.orchestrator = replacement
+        if self.gateway is not None:
+            self.gateway.orchestrator = self.orchestrator
         self._bind_vram_guard()
+
+    def run_rebalance_sync(self) -> dict[str, int]:
+        use_mock = self.retrieval_mode != "cuda"
+        shared_embedder = None if use_mock else self.router.embedder
+        stats = run_rebalance(mock_models=use_mock, embedder=shared_embedder)
+        self.invalidate_source_cache()
+        return stats
 
     def get_chunk_counts(self) -> dict[str, int]:
         db_path = resolve_path(self.settings["paths"]["fts_db_path"], PROJECT_ROOT)
@@ -208,7 +286,7 @@ class JarvisDesktopState:
         if not db_path.exists():
             return counts
         try:
-            with sqlite3.connect(str(db_path)) as conn:
+            with closing(sqlite3.connect(str(db_path), timeout=10.0)) as conn:
                 rows = conn.execute(
                     "SELECT source_type, COUNT(*) FROM chunks_meta GROUP BY source_type"
                 ).fetchall()
@@ -221,6 +299,8 @@ class JarvisDesktopState:
     def invalidate_source_cache(self) -> None:
         self._source_summary_cache = None
         self._source_summary_ts = 0.0
+        if getattr(self, "router", None) is not None:
+            self.router.invalidate_caches()
 
     def get_source_summary(self, force: bool = False) -> list[dict[str, Any]]:
         now = time.perf_counter()
@@ -249,11 +329,11 @@ class JarvisDesktopState:
 
     def get_status_payload(self) -> dict[str, Any]:
         api_key = os.getenv("GEMINI_API_KEY", "").strip()
-        has_key = bool(api_key and api_key != "your_gemini_api_key_here")
+        has_key = is_valid_api_key(api_key)
         or_key = os.getenv("OPENROUTER_API_KEY", "").strip()
-        has_or_key = bool(or_key)
+        has_or_key = is_valid_api_key(or_key)
         custom_key = os.getenv("CUSTOM_OPENAI_API_KEY", "").strip()
-        has_custom_key = bool(custom_key)
+        has_custom_key = is_valid_api_key(custom_key)
         sources = self.get_source_summary()
         av_dir = STATIC_DIR / "avatars"
         av_mtimes = [
@@ -263,6 +343,8 @@ class JarvisDesktopState:
         ]
         avatar_ts = max(av_mtimes) if av_mtimes else 1
         return {
+            "version": self.settings["app"]["version"],
+            "privacy_mode": self.settings["app"]["privacy_mode"],
             "voice_state": self.voice_state,
             "voice_running": bool(self.gateway and self.gateway.is_running),
             "has_api_key": has_key,
@@ -287,7 +369,7 @@ class JarvisDesktopState:
             "auto_watch_inbox": self.auto_watch_inbox,
             "reply_mode": self.reply_mode,
             "assistant_name": os.getenv("JARVIS_ASSISTANT_NAME", self.assistant_name).strip() or "小螺号-贾维斯",
-            "assistant_avatar": os.getenv("JARVIS_ASSISTANT_AVATAR", self.assistant_avatar).strip().lower() or "male",
+            "assistant_avatar": os.getenv("JARVIS_ASSISTANT_AVATAR", self.assistant_avatar).strip().lower() or "ironman",
             "has_ironman_png": (STATIC_DIR / "avatars" / "ironman.png").exists(),
             "avatar_ts": avatar_ts,
             "tts_engine": self.tts_engine,
@@ -303,36 +385,43 @@ class JarvisDesktopState:
             "last_error": self.last_error,
         }
 
+    def schedule_smooth_reconnect(self, notice: str = "已切换语音配置，已自动为您平滑重连。") -> None:
+        if self._reconnect_task and not self._reconnect_task.done():
+            self._reconnect_task.cancel()
+        self._reconnect_task = asyncio.create_task(self.smooth_reconnect_voice(notice))
+
     async def smooth_reconnect_voice(self, notice: str = "已切换语音配置，已自动为您平滑重连。") -> None:
-        """等待当前播报自然收尾后再无缝重启语音会话，避免把一句话截断一半。"""
-        if not (self.gateway and self.gateway.is_running):
+        """等待当前播报自然收尾后再无缝重启语音会话，单实例防连点竞争。"""
+        try:
+            if not (self.gateway and self.gateway.is_running):
+                return
+            deadline = time.perf_counter() + 4.5
+            while (
+                self.gateway
+                and self.gateway.is_running
+                and self.gateway.speaker.is_playing_or_tail(0.25)
+                and time.perf_counter() < deadline
+            ):
+                await asyncio.sleep(0.15)
+            if not (self.gateway and self.gateway.is_running):
+                return
+            await self.stop_voice(broadcast_idle=False)
+            await self.start_voice()
+            await self.broadcast({
+                "type": "status_sync",
+                "status": await asyncio.to_thread(self.get_status_payload),
+            })
+            await self.broadcast({"type": "system", "message": notice})
+        except asyncio.CancelledError:
             return
-        deadline = time.perf_counter() + 4.5
-        while (
-            self.gateway
-            and self.gateway.is_running
-            and self.gateway.speaker.is_playing_or_tail(0.25)
-            and time.perf_counter() < deadline
-        ):
-            await asyncio.sleep(0.15)
-        if not (self.gateway and self.gateway.is_running):
-            return
-        await self.stop_voice()
-        await self.start_voice()
-        await self.broadcast({
-            "type": "status_sync",
-            "status": await asyncio.to_thread(self.get_status_payload),
-        })
-        await self.broadcast({"type": "system", "message": notice})
 
     async def broadcast(self, payload: dict[str, Any]) -> None:
         if payload.get("type") == "turn_transcript_saved":
             u = str(payload.get("user") or "").strip()
             a = str(payload.get("assistant") or "").strip()
-            if u:
-                await asyncio.to_thread(append_history, "user", u)
-            if a:
-                await asyncio.to_thread(append_history, "assistant", a, {"source": "voice"})
+            if u or a:
+                async with self.history_lock:
+                    await asyncio.to_thread(append_turn, u, a, {"source": "voice"})
             if u:
                 saved = await asyncio.to_thread(auto_extract_memory_from_turn, u, a)
                 if saved:
@@ -384,9 +473,7 @@ class JarvisDesktopState:
             if reply_mode_changed and self.gateway and self.gateway.is_running:
                 await self.gateway.set_reply_mode_live(self.reply_mode)
             if payload.get("reconnect_voice") and self.gateway and self.gateway.is_running:
-                asyncio.create_task(
-                    self.smooth_reconnect_voice("已切换语音配置，已自动为您平滑重连。")
-                )
+                self.schedule_smooth_reconnect("已切换语音配置，已自动为您平滑重连。")
             status_payload = await asyncio.to_thread(self.get_status_payload)
             dead_ui: list[WebSocket] = []
             ui_text = json.dumps(payload, ensure_ascii=False)
@@ -420,53 +507,67 @@ class JarvisDesktopState:
             asyncio.run_coroutine_threadsafe(self.broadcast(payload), self.loop)
 
     async def start_voice(self) -> dict[str, Any]:
-        if self.voice_task and not self.voice_task.done():
-            return {"ok": True, "state": self.voice_state, "message": "语音对话已在运行中"}
+        async with self._voice_lock:
+            if self.orchestrator.offline_mode:
+                return {"ok": False, "error": "离线模式下已停用云端实时语音，可使用本地文字推理。"}
+            if self.voice_task and not self.voice_task.done():
+                return {"ok": True, "state": self.voice_state, "message": "语音对话已在运行中"}
 
-        self.orchestrator._refresh_env()
-        api_key = os.getenv("GEMINI_API_KEY", "").strip()
-        if not api_key or api_key == "your_gemini_api_key_here":
-            return {"ok": False, "need_api_key": True, "error": "请先在右上角「设置」中填入 GEMINI_API_KEY。"}
+            self.orchestrator._refresh_env()
+            api_key = os.getenv("GEMINI_API_KEY", "").strip()
+            if not is_valid_api_key(api_key):
+                return {"ok": False, "need_api_key": True, "error": "请先在右上角「设置」中填入有效的 GEMINI_API_KEY。"}
 
-        self.last_error = ""
-        self.gateway = VoiceLiveGateway(
-            orchestrator=self.orchestrator,
-            model_id=self.voice_model,
-            input_device=self.input_device,
-            output_device=self.output_device,
-            headset_mode=self.headset_mode,
-            reply_mode=self.reply_mode,
-            mock_llm=False,
-            on_card=lambda _card: None,
-            on_event=self.emit_from_any_thread,
-        )
+            self.last_error = ""
+            self.voice_state = "connecting"
+            await self.broadcast({"type": "voice_state", "state": "connecting", "model": self.voice_model})
 
-        async def _runner() -> None:
-            try:
-                assert self.gateway is not None
-                await self.gateway.run_live_session()
-            except Exception as exc:
-                self.last_error = str(exc)
-                await self.broadcast({"type": "error", "message": f"语音连接中断：{exc}"})
-            finally:
-                self.voice_state = "idle"
+            self.gateway = VoiceLiveGateway(
+                orchestrator=self.orchestrator,
+                model_id=self.voice_model,
+                input_device=self.input_device,
+                output_device=self.output_device,
+                headset_mode=self.headset_mode,
+                reply_mode=self.reply_mode,
+                mock_llm=False,
+                on_card=lambda _card: None,
+                on_event=self.emit_from_any_thread,
+            )
+
+            async def _runner() -> None:
+                try:
+                    assert self.gateway is not None
+                    await self.gateway.run_live_session()
+                except asyncio.CancelledError:
+                    pass
+                except Exception as exc:
+                    self.last_error = str(exc)
+                    await self.broadcast({"type": "error", "message": f"语音连接中断：{exc}"})
+                finally:
+                    self.voice_state = "idle"
+                    await self.broadcast({"type": "voice_state", "state": "idle"})
+
+            self.voice_task = asyncio.create_task(_runner())
+            return {"ok": True, "state": "connecting", "message": f"正在连接 {self.voice_model}..."}
+
+    async def stop_voice(self, broadcast_idle: bool = True) -> dict[str, Any]:
+        async with self._voice_lock:
+            if self.gateway:
+                self.gateway.request_stop()
+            if self.voice_task and not self.voice_task.done():
+                try:
+                    await asyncio.wait_for(self.voice_task, timeout=3.0)
+                except (asyncio.TimeoutError, asyncio.CancelledError):
+                    if not self.voice_task.done():
+                        self.voice_task.cancel()
+                        try:
+                            await self.voice_task
+                        except (asyncio.CancelledError, Exception):
+                            pass
+            self.voice_state = "idle"
+            if broadcast_idle:
                 await self.broadcast({"type": "voice_state", "state": "idle"})
-
-        self.voice_task = asyncio.create_task(_runner())
-        return {"ok": True, "state": "connecting", "message": f"正在连接 {self.voice_model}..."}
-
-    async def stop_voice(self) -> dict[str, Any]:
-        if self.gateway:
-            self.gateway.request_stop()
-        if self.voice_task and not self.voice_task.done():
-            try:
-                await asyncio.wait_for(self.voice_task, timeout=3.0)
-            except (asyncio.TimeoutError, asyncio.CancelledError):
-                if not self.voice_task.done():
-                    self.voice_task.cancel()
-        self.voice_state = "idle"
-        await self.broadcast({"type": "voice_state", "state": "idle"})
-        return {"ok": True, "state": "idle", "message": "已关闭麦克风对话"}
+            return {"ok": True, "state": "idle", "message": "已关闭麦克风对话"}
 
     async def barge_in(self) -> dict[str, Any]:
         local_tts_manager.stop_speaking()
@@ -495,6 +596,11 @@ async def homepage(_request: Request) -> FileResponse:
             "Expires": "0",
         },
     )
+
+
+async def api_health(_request: Request) -> JSONResponse:
+    """启动探针不扫描语料目录，也不读取个人用量和对话资料。"""
+    return JSONResponse({"ok": True, "service": "jarvis", "version": state.settings["app"]["version"]})
 
 
 async def api_status(_request: Request) -> JSONResponse:
@@ -532,14 +638,14 @@ def _fetch_available_gemini_models() -> dict[str, Any]:
         "gemini-helium",
     ]
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
-    if not api_key or api_key == "your_gemini_api_key_here":
+    if state.orchestrator.offline_mode or not is_valid_api_key(api_key):
         return {"ok": True, "source": "preset", "voice_models": fallback_voice, "text_models": fallback_text}
 
     try:
         from google import genai
 
-        client = genai.Client(api_key=api_key, http_options={"api_version": "v1beta"})
-        models = list(client.models.list())
+        with genai.Client(api_key=api_key, http_options={"api_version": "v1beta", "timeout": 15000}) as client:
+            models = list(client.models.list())
         voice_set: list[str] = []
         text_set: list[str] = []
 
@@ -587,13 +693,15 @@ def _fetch_available_gemini_models() -> dict[str, Any]:
         return {
             "ok": True,
             "source": "preset",
-            "error": str(exc)[:160],
+            "error": "暂时无法获取在线模型，已使用预设列表。",
             "voice_models": fallback_voice,
             "text_models": fallback_text,
         }
 
 
 def _fetch_magpie_models() -> list[str]:
+    if state.orchestrator.offline_mode:
+        return []
     import httpx
     base_url = (os.getenv("MAGPIE_BASE_URL", "").strip() or "http://127.0.0.1:3425/v1").rstrip("/")
     magpie_key = os.getenv("MAGPIE_API_KEY", "").strip()
@@ -628,13 +736,31 @@ async def api_models(request: Request) -> JSONResponse:
 
 
 async def api_settings(request: Request) -> JSONResponse:
-    body = await request.json()
-    updates: dict[str, str] = {}
+    body, err = await _read_json_dict(request)
+    if err is not None or body is None:
+        return err or JSONResponse({"ok": False, "error": "请求无效"}, status_code=400)
+    updates: dict[str, str | None] = {}
+    # 先校验整份输入，避免错误设备编号造成配置只保存了一半。
+    for name, value in body.items():
+        if name in ("input_device", "output_device"):
+            if value not in (None, "", "default") and not re.fullmatch(r"\d{1,6}", str(value)):
+                return JSONResponse({"ok": False, "error": "无效的音频设备索引"}, status_code=400)
+        elif name.startswith("clear_") or name in ("headset_mode", "auto_web_fallback", "auto_watch_inbox", "auto_speak_replies"):
+            if not isinstance(value, bool):
+                return JSONResponse({"ok": False, "error": "开关必须为布尔值"}, status_code=400)
+        elif not isinstance(value, str) or "".join(value.splitlines()) != value or "\x00" in value:
+            return JSONResponse({"ok": False, "error": "设置值必须是单行文本"}, status_code=400)
 
-    if "api_key" in body and str(body["api_key"]).strip():
+    if body.get("clear_api_key"):
+        updates["GEMINI_API_KEY"] = ""
+    elif "api_key" in body and str(body["api_key"]).strip():
         updates["GEMINI_API_KEY"] = str(body["api_key"]).strip()
-    if "openrouter_api_key" in body and str(body["openrouter_api_key"]).strip():
+
+    if body.get("clear_openrouter_api_key"):
+        updates["OPENROUTER_API_KEY"] = ""
+    elif "openrouter_api_key" in body and str(body["openrouter_api_key"]).strip():
         updates["OPENROUTER_API_KEY"] = str(body["openrouter_api_key"]).strip()
+
     if "text_provider" in body and str(body["text_provider"]).strip().lower() in ("gemini", "openrouter", "magpie", "custom"):
         state.text_provider = str(body["text_provider"]).strip().lower()
         updates["JARVIS_TEXT_PROVIDER"] = state.text_provider
@@ -644,7 +770,9 @@ async def api_settings(request: Request) -> JSONResponse:
     if "custom_model" in body and str(body["custom_model"]).strip():
         state.custom_model = str(body["custom_model"]).strip()
         updates["CUSTOM_OPENAI_MODEL"] = state.custom_model
-    if "custom_api_key" in body and str(body["custom_api_key"]).strip():
+    if body.get("clear_custom_api_key"):
+        updates["CUSTOM_OPENAI_API_KEY"] = ""
+    elif "custom_api_key" in body and str(body["custom_api_key"]).strip():
         updates["CUSTOM_OPENAI_API_KEY"] = str(body["custom_api_key"]).strip()
     if "magpie_base_url" in body and str(body["magpie_base_url"]).strip():
         state.magpie_base_url = str(body["magpie_base_url"]).strip()
@@ -652,7 +780,9 @@ async def api_settings(request: Request) -> JSONResponse:
     if "magpie_model" in body and str(body["magpie_model"]).strip():
         state.magpie_model = str(body["magpie_model"]).strip()
         updates["MAGPIE_MODEL"] = state.magpie_model
-    if "magpie_api_key" in body and str(body["magpie_api_key"]).strip():
+    if body.get("clear_magpie_api_key"):
+        updates["MAGPIE_API_KEY"] = ""
+    elif "magpie_api_key" in body and str(body["magpie_api_key"]).strip():
         updates["MAGPIE_API_KEY"] = str(body["magpie_api_key"]).strip()
     if "openrouter_model" in body and str(body["openrouter_model"]).strip():
         state.openrouter_model = str(body["openrouter_model"]).strip()
@@ -677,11 +807,17 @@ async def api_settings(request: Request) -> JSONResponse:
             state.rebuild_router()
     if "input_device" in body:
         val = body["input_device"]
-        state.input_device = None if val in (None, "", "default") else int(val)
+        try:
+            state.input_device = None if val in (None, "", "default") else int(val)
+        except (TypeError, ValueError):
+            return JSONResponse({"ok": False, "error": "无效的输入设备索引"}, status_code=400)
         updates["JARVIS_INPUT_DEVICE"] = "" if state.input_device is None else str(state.input_device)
     if "output_device" in body:
         val = body["output_device"]
-        state.output_device = None if val in (None, "", "default") else int(val)
+        try:
+            state.output_device = None if val in (None, "", "default") else int(val)
+        except (TypeError, ValueError):
+            return JSONResponse({"ok": False, "error": "无效的输出设备索引"}, status_code=400)
         updates["JARVIS_OUTPUT_DEVICE"] = "" if state.output_device is None else str(state.output_device)
     if "headset_mode" in body:
         state.headset_mode = bool(body["headset_mode"])
@@ -729,12 +865,11 @@ async def api_settings(request: Request) -> JSONResponse:
 
     if updates:
         _save_env_updates(updates)
+        state._models_cache = None
 
     voice_reconnected = False
     if voice_config_changed and state.gateway and state.gateway.is_running:
-        asyncio.create_task(
-            state.smooth_reconnect_voice("已切换语音配置，已自动为您平滑重连。")
-        )
+        state.schedule_smooth_reconnect("已切换语音配置，已自动为您平滑重连。")
         voice_reconnected = True
 
     payload = await asyncio.to_thread(state.get_status_payload)
@@ -764,13 +899,18 @@ async def api_voice_commit(_request: Request) -> JSONResponse:
 
 
 async def api_chat(request: Request) -> JSONResponse:
-    body = await request.json()
-    query = str(body.get("query", "")).strip()
+    body, err = await _read_json_dict(request)
+    if err is not None or body is None:
+        return err or JSONResponse({"ok": False, "error": "请求无效"}, status_code=400)
+    query = body["query"].strip() if isinstance(body.get("query"), str) else ""
     source_id = body.get("source_id") or None
+    if source_id and (not isinstance(source_id, str) or not state.sources.get(source_id, {}).get("enabled")):
+        return JSONResponse({"ok": False, "error": "数据源不可用"}, status_code=400)
     use_deep = bool(body.get("use_deep_model", False))
     if not query:
         return JSONResponse({"ok": False, "error": "请输入内容"}, status_code=400)
 
+    generation = state.history_generation
     t0 = time.perf_counter()
     try:
         result = await asyncio.to_thread(
@@ -787,26 +927,24 @@ async def api_chat(request: Request) -> JSONResponse:
     elapsed = round(time.perf_counter() - t0, 2)
     result["elapsed_sec"] = elapsed
 
-    await asyncio.to_thread(append_history, "user", query)
-    await asyncio.to_thread(
-        append_history,
-        "assistant",
-        result.get("answer", ""),
-        {
+    async with state.history_lock:
+        if generation != state.history_generation:
+            return JSONResponse({"ok": True, "discarded": True})
+        await asyncio.to_thread(append_turn, query, result.get("answer", ""), {
             "question": query,
             "elapsed_sec": elapsed,
             "evidence": (result.get("evidence") or [])[:4],
             "request_id": result.get("request_id", ""),
             "usedWebFallback": bool(result.get("used_web_fallback")),
             "autoExpanded": bool(result.get("auto_expanded")),
-        },
-    )
+        })
 
     # 若产生了待办更新或待确认动作提案，同步推送给前端
     if result.get("action_kind") in ("todo", "todo_list"):
         await state.broadcast({"type": "todos_updated", "todos": state.actions.list_todos()})
     if result.get("action_kind") == "kb_import":
-        await state.broadcast({"type": "status_sync", "status": state.get_status_payload()})
+        state.invalidate_source_cache()
+        await state.broadcast({"type": "status_sync", "status": await asyncio.to_thread(state.get_status_payload)})
     if result.get("action_kind") == "persona":
         act_res = result.get("action_result") or {}
         reconnect_voice = False
@@ -847,7 +985,7 @@ async def api_chat(request: Request) -> JSONResponse:
         if reply_mode_changed and state.gateway and state.gateway.is_running:
             await state.gateway.set_reply_mode_live(state.reply_mode)
         if reconnect_voice and state.gateway and state.gateway.is_running:
-            asyncio.create_task(state.smooth_reconnect_voice("已切换语音配置，已自动为您平滑重连。"))
+            state.schedule_smooth_reconnect("已切换语音配置，已自动为您平滑重连。")
         await state.broadcast({"type": "status_sync", "status": state.get_status_payload()})
     if result.get("action_kind") == "action_proposal":
         act_res = result.get("action_result") or {}
@@ -869,12 +1007,17 @@ async def api_usage_get(_request: Request) -> JSONResponse:
 
 
 async def api_usage_limits(request: Request) -> JSONResponse:
-    body = await request.json()
-    summary = usage_tracker.update_limits(
-        text_rpd=int(body["text_rpd"]) if body.get("text_rpd") else None,
-        voice_sessions_rpd=int(body["voice_sessions_rpd"]) if body.get("voice_sessions_rpd") else None,
-        daily_tokens=int(body["daily_tokens"]) if body.get("daily_tokens") else None,
-    )
+    body, err = await _read_json_dict(request)
+    if err is not None or body is None:
+        return err or JSONResponse({"ok": False, "error": "请求无效"}, status_code=400)
+    try:
+        summary = usage_tracker.update_limits(
+            text_rpd=int(body["text_rpd"]) if body.get("text_rpd") else None,
+            voice_sessions_rpd=int(body["voice_sessions_rpd"]) if body.get("voice_sessions_rpd") else None,
+            daily_tokens=int(body["daily_tokens"]) if body.get("daily_tokens") else None,
+        )
+    except (TypeError, ValueError):
+        return JSONResponse({"ok": False, "error": "额度上限必须为正整数"}, status_code=400)
     await state.broadcast({"type": "usage_updated", "usage": summary})
     return JSONResponse({"ok": True, "usage": summary})
 
@@ -887,19 +1030,23 @@ async def api_usage_reset(_request: Request) -> JSONResponse:
 
 async def api_export_html(request: Request) -> JSONResponse:
     """将单条回答一键排版为公众号呼吸感 HTML 页面并保存至本地 data/exports/。"""
-    body = await request.json()
-    question = str(body.get("question", "")).strip() or "小螺号-贾维斯 知识整理"
+    body, err = await _read_json_dict(request)
+    if err is not None or body is None:
+        return err or JSONResponse({"ok": False, "error": "请求无效"}, status_code=400)
+    brand = (os.getenv("JARVIS_ASSISTANT_NAME", "小螺号-贾维斯") or "小螺号-贾维斯").strip()
+    question = str(body.get("question", "")).strip() or f"{brand} 知识整理"
     answer = str(body.get("answer", "")).strip()
     evidence = body.get("evidence") if isinstance(body.get("evidence"), list) else []
     if not answer:
         return JSONResponse({"ok": False, "error": "回答内容为空"}, status_code=400)
 
+    evidence = [e for e in evidence if isinstance(e, dict)]
     page_html, body_html = render_standalone_preview_page(question, answer, evidence)
     exports_dir = PROJECT_ROOT / "data" / "exports"
     exports_dir.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(TZ_SHANGHAI).strftime("%Y%m%d_%H%M%S")
     safe_q = re.sub(r"[^A-Za-z0-9_\u4e00-\u9fff-]+", "_", question)[:24] or "echo_note"
-    filename = f"echo_{stamp}_{safe_q}.html"
+    filename = f"echo_{stamp}_{safe_q}_{uuid.uuid4().hex[:8]}.html"
     out_path = exports_dir / filename
     out_path.write_text(page_html, encoding="utf-8")
 
@@ -916,13 +1063,25 @@ async def api_export_html(request: Request) -> JSONResponse:
 
 async def serve_export_html(request: Request) -> FileResponse:
     filename = request.path_params["filename"]
-    # 防止路径穿越
     if "/" in filename or "\\" in filename or ".." in filename or not filename.endswith(".html"):
         return JSONResponse({"ok": False, "error": "非法文件名"}, status_code=400)  # type: ignore[return-value]
-    target = (PROJECT_ROOT / "data" / "exports" / filename).resolve()
-    if not target.exists():
+    exports_root = (PROJECT_ROOT / "data" / "exports").resolve()
+    target = (exports_root / filename).resolve()
+    if not target.is_relative_to(exports_root) or not target.is_file():
         return JSONResponse({"ok": False, "error": "文件不存在"}, status_code=404)  # type: ignore[return-value]
-    return FileResponse(target, headers={"Cache-Control": "no-store"})
+    return FileResponse(
+        target,
+        headers={
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+            # 强制在独立不透明沙盒源中渲染导出页，彻底隔离对 127.0.0.1:8765/api/* 的同源访问权限
+            "Content-Security-Policy": (
+                "sandbox allow-scripts; default-src 'none'; "
+                "style-src 'unsafe-inline'; img-src data: http: https:; "
+                "font-src data:; media-src data: blob:; script-src 'unsafe-inline'"
+            ),
+        },
+    )
 
 
 async def api_todos_get(_request: Request) -> JSONResponse:
@@ -930,7 +1089,9 @@ async def api_todos_get(_request: Request) -> JSONResponse:
 
 
 async def api_todos_post(request: Request) -> JSONResponse:
-    body = await request.json()
+    body, err = await _read_json_dict(request)
+    if err is not None or body is None:
+        return err or JSONResponse({"ok": False, "error": "请求无效"}, status_code=400)
     res = state.actions.add_todo(str(body.get("content", "")), str(body.get("due_time", "")))
     await state.broadcast({"type": "todos_updated", "todos": state.actions.list_todos()})
     return JSONResponse({**res, "todos": state.actions.list_todos()})
@@ -966,7 +1127,9 @@ async def api_action_cancel(request: Request) -> JSONResponse:
 
 async def api_knowledge_import(request: Request) -> JSONResponse:
     """将粘贴的文本或 JSONL 规范写入 data/raw_readonly/<source_id>/ 并立即切块建索引。"""
-    body = await request.json()
+    body, err = await _read_json_dict(request)
+    if err is not None or body is None:
+        return err or JSONResponse({"ok": False, "error": "请求无效"}, status_code=400)
     source_id = str(body.get("source_id", "")).strip()
     raw_content = str(body.get("content", "")).strip()
     speaker = str(body.get("speaker", "我")).strip() or "我"
@@ -982,10 +1145,11 @@ async def api_knowledge_import(request: Request) -> JSONResponse:
     src_dir.mkdir(parents=True, exist_ok=True)
 
     safe_name = re.sub(r"[^A-Za-z0-9_\u4e00-\u9fff-]+", "_", title)[:32] or "import"
-    stamp = datetime.now(TZ_SHANGHAI).strftime("%Y%m%d_%H%M%S")
-    out_file = src_dir / f"{stamp}_{safe_name}.jsonl"
+    now_dt = datetime.now(TZ_SHANGHAI)
+    stamp = now_dt.strftime("%Y%m%d_%H%M%S")
+    out_file = src_dir / f"{stamp}_{safe_name}_{uuid.uuid4().hex[:8]}.jsonl"
 
-    now_iso = datetime.now(TZ_SHANGHAI).isoformat(timespec="seconds")
+    now_iso = now_dt.isoformat(timespec="seconds")
     jsonl_lines: list[str] = []
     for raw_line in raw_content.splitlines():
         line = raw_line.strip()
@@ -994,10 +1158,13 @@ async def api_knowledge_import(request: Request) -> JSONResponse:
         if line.startswith("{") and line.endswith("}"):
             try:
                 obj = json.loads(line)
-                if "text" in obj:
-                    obj.setdefault("timestamp", now_iso)
-                    obj.setdefault("speaker", speaker)
-                    jsonl_lines.append(json.dumps(obj, ensure_ascii=False))
+                if isinstance(obj, dict) and "text" in obj:
+                    norm_ts, _ = normalize_timestamp(str(obj.get("timestamp") or ""), fallback_dt=now_dt)
+                    obj["timestamp"] = norm_ts
+                    obj["speaker"] = str(obj.get("speaker") or speaker).strip() or speaker
+                    obj["text"] = str(obj.get("text") or "").strip()
+                    if obj["text"]:
+                        jsonl_lines.append(json.dumps(obj, ensure_ascii=False))
                     continue
             except json.JSONDecodeError:
                 pass
@@ -1005,9 +1172,11 @@ async def api_knowledge_import(request: Request) -> JSONResponse:
             json.dumps({"timestamp": now_iso, "speaker": speaker, "text": line}, ensure_ascii=False)
         )
 
+    if not jsonl_lines:
+        return JSONResponse({"ok": False, "error": "未解析出有效文本行"}, status_code=400)
+
     out_file.write_text("\n".join(jsonl_lines) + "\n", encoding="utf-8")
-    stats = await asyncio.to_thread(run_rebalance, state.retrieval_mode != "cuda")
-    state.invalidate_source_cache()
+    stats = await asyncio.to_thread(state.run_rebalance_sync)
     status = await asyncio.to_thread(state.get_status_payload)
     await state.broadcast({"type": "status_sync", "status": status})
     return JSONResponse(
@@ -1022,8 +1191,7 @@ async def api_knowledge_import(request: Request) -> JSONResponse:
 
 
 async def api_knowledge_reindex(_request: Request) -> JSONResponse:
-    stats = await asyncio.to_thread(run_rebalance, state.retrieval_mode != "cuda")
-    state.invalidate_source_cache()
+    stats = await asyncio.to_thread(state.run_rebalance_sync)
     status = await asyncio.to_thread(state.get_status_payload)
     await state.broadcast({"type": "status_sync", "status": status})
     return JSONResponse({"ok": True, "rebalance_stats": stats, "status": status})
@@ -1036,11 +1204,12 @@ async def api_wechat_inbox_open(_request: Request) -> JSONResponse:
 
 
 async def api_wechat_inbox_import(request: Request) -> JSONResponse:
-    try:
-        body = await request.json()
-    except Exception:
-        body = {}
+    body, err = await _read_json_dict(request)
+    if err is not None or body is None:
+        return err or JSONResponse({"ok": False}, status_code=400)
     source_id = str(body.get("source_id", "wechat")).strip() or "wechat"
+    if not state.sources.get(source_id, {}).get("enabled"):
+        return JSONResponse({"ok": False, "error": "数据源不可用"}, status_code=400)
     res = await asyncio.to_thread(
         import_wechat_folder,
         DEFAULT_INBOX_DIR,
@@ -1070,13 +1239,16 @@ async def api_universal_inbox_scan(_request: Request) -> JSONResponse:
 
 async def api_knowledge_upload(request: Request) -> JSONResponse:
     """接收前端多格式文件上传（PDF/Word/HTML/MD/TXT/CSV/JSON/ZIP）并切块入库。"""
-    form = await request.form()
-    source_id = str(form.get("source_id") or "articles").strip()
-    upload = form.get("file")
-    if upload is None or not hasattr(upload, "read"):
-        return JSONResponse({"ok": False, "error": "请选择要导入的文件"}, status_code=400)
-    filename = getattr(upload, "filename", "") or "uploaded.txt"
-    raw_bytes = await upload.read()
+    async with request.form(max_files=1, max_fields=8) as form:
+        source_id = str(form.get("source_id") or "articles").strip()
+        upload = form.get("file")
+        if upload is None or not hasattr(upload, "read"):
+            return JSONResponse({"ok": False, "error": "请选择要导入的文件"}, status_code=400)
+        filename = getattr(upload, "filename", "") or "uploaded.txt"
+        max_upload_bytes = 120 * 1024 * 1024
+        raw_bytes = await upload.read(max_upload_bytes + 1)
+        if len(raw_bytes) > max_upload_bytes:
+            return JSONResponse({"ok": False, "error": "单个上传文件超过 120MB 上限，请放入待导入目录批量扫描"}, status_code=413)
     if not raw_bytes:
         return JSONResponse({"ok": False, "error": "文件内容为空"}, status_code=400)
     try:
@@ -1086,8 +1258,10 @@ async def api_knowledge_upload(request: Request) -> JSONResponse:
             raw_bytes,
             source_id,
             state.retrieval_mode != "cuda",
-            True,
+            False,
         )
+        if res.get("ok"):
+            res["rebalance_stats"] = await asyncio.to_thread(state.run_rebalance_sync)
     except Exception as exc:
         return JSONResponse({"ok": False, "error": f"解析失败：{exc}"}, status_code=400)
     state.invalidate_source_cache()
@@ -1098,7 +1272,9 @@ async def api_knowledge_upload(request: Request) -> JSONResponse:
 
 async def api_knowledge_import_folder(request: Request) -> JSONResponse:
     """将用户指定的任意本机文件夹批量解析导入指定数据源（只读原件，不修改）。"""
-    body = await request.json()
+    body, err = await _read_json_dict(request)
+    if err is not None or body is None:
+        return err or JSONResponse({"ok": False, "error": "请求无效"}, status_code=400)
     folder = str(body.get("folder", "")).strip().strip('"').strip("'")
     source_id = str(body.get("source_id", "articles")).strip() or "articles"
     if not folder:
@@ -1109,8 +1285,10 @@ async def api_knowledge_import_folder(request: Request) -> JSONResponse:
         source_id,
         state.retrieval_mode != "cuda",
         False,
-        True,
+        False,
     )
+    if res.get("ok") and int(res.get("imported_files", 0) or 0) > 0:
+        res["rebalance_stats"] = await asyncio.to_thread(state.run_rebalance_sync)
     state.invalidate_source_cache()
     status = await asyncio.to_thread(state.get_status_payload)
     await state.broadcast({"type": "status_sync", "status": status})
@@ -1118,7 +1296,9 @@ async def api_knowledge_import_folder(request: Request) -> JSONResponse:
 
 
 async def api_tts_speak(request: Request) -> JSONResponse:
-    body = await request.json()
+    body, err = await _read_json_dict(request)
+    if err is not None or body is None:
+        return err or JSONResponse({"ok": False, "error": "请求无效"}, status_code=400)
     text = str(body.get("text", "")).strip()
     engine = str(body.get("engine") or state.tts_engine or "kokoro").strip().lower()
     if engine == "gemini":
@@ -1126,7 +1306,11 @@ async def api_tts_speak(request: Request) -> JSONResponse:
     gender = str(body.get("gender") or ("female" if state.assistant_avatar == "female" else "male")).strip().lower()
     kv_raw = str(body.get("kokoro_voice") or state.kokoro_voice or "auto").strip()
     kokoro_sid = int(kv_raw) if kv_raw.isdigit() else None
-    speed = float(body.get("speed") or 1.05)
+    try:
+        raw_speed = float(body.get("speed") if body.get("speed") is not None else 1.05)
+        speed = max(0.5, min(2.0, raw_speed)) if math.isfinite(raw_speed) else 1.05
+    except (TypeError, ValueError):
+        speed = 1.05
     res = local_tts_manager.speak_async(
         text=text,
         engine=engine,
@@ -1139,14 +1323,16 @@ async def api_tts_speak(request: Request) -> JSONResponse:
 
 
 async def api_tts_cosyvoice_prompt(request: Request) -> JSONResponse:
-    form = await request.form()
-    gender = str(form.get("gender") or "male").strip().lower()
-    prompt_text = str(form.get("prompt_text") or "").strip()
-    upload = form.get("file")
-    if upload is None or not hasattr(upload, "read"):
-        return JSONResponse({"ok": False, "error": "请选择一段 5–10 秒的参考音频文件（.wav / .mp3 / .flac）"}, status_code=400)
-    filename = getattr(upload, "filename", "") or "voice.wav"
-    raw_bytes = await upload.read()
+    async with request.form(max_files=1, max_fields=8) as form:
+        gender = str(form.get("gender") or "male").strip().lower()
+        prompt_text = str(form.get("prompt_text") or "").strip()
+        upload = form.get("file")
+        if upload is None or not hasattr(upload, "read"):
+            return JSONResponse({"ok": False, "error": "请选择一段 5–10 秒的参考音频文件（.wav / .mp3 / .flac）"}, status_code=400)
+        filename = getattr(upload, "filename", "") or "voice.wav"
+        raw_bytes = await upload.read(25 * 1024 * 1024 + 1)
+    if len(raw_bytes) > 25 * 1024 * 1024:
+        return JSONResponse({"ok": False, "error": "参考音频不能超过 25MB"}, status_code=413)
     res = await asyncio.to_thread(
         local_tts_manager.save_cosyvoice_prompt, gender, raw_bytes, filename, prompt_text
     )
@@ -1158,7 +1344,9 @@ async def api_tts_cosyvoice_prompt(request: Request) -> JSONResponse:
 
 
 async def api_tts_cosyvoice_reset(request: Request) -> JSONResponse:
-    body = await request.json()
+    body, err = await _read_json_dict(request)
+    if err is not None or body is None:
+        return err or JSONResponse({"ok": False, "error": "请求无效"}, status_code=400)
     gender = str(body.get("gender") or "male").strip().lower()
     res = await asyncio.to_thread(local_tts_manager.reset_cosyvoice_prompt, gender)
     status = state.get_status_payload()
@@ -1187,14 +1375,14 @@ async def api_persona_avatar_upload(request: Request) -> JSONResponse:
     import io
     from PIL import Image, ImageOps
 
-    form = await request.form()
-    avatar = str(form.get("avatar") or state.assistant_avatar or "ironman").strip().lower()
-    if avatar not in ("male", "female", "ironman"):
-        return JSONResponse({"ok": False, "error": "不支持的形象类型"}, status_code=400)
-    upload = form.get("file")
-    if upload is None or not hasattr(upload, "read"):
-        return JSONResponse({"ok": False, "error": "请选择图片文件"}, status_code=400)
-    raw = await upload.read()
+    async with request.form(max_files=1, max_fields=8) as form:
+        avatar = str(form.get("avatar") or state.assistant_avatar or "ironman").strip().lower()
+        if avatar not in ("male", "female", "ironman"):
+            return JSONResponse({"ok": False, "error": "不支持的形象类型"}, status_code=400)
+        upload = form.get("file")
+        if upload is None or not hasattr(upload, "read"):
+            return JSONResponse({"ok": False, "error": "请选择图片文件"}, status_code=400)
+        raw = await upload.read(15 * 1024 * 1024 + 1)
     if not raw or len(raw) > 15 * 1024 * 1024:
         return JSONResponse({"ok": False, "error": "图片为空或超过 15MB"}, status_code=400)
 
@@ -1234,14 +1422,20 @@ async def api_memory_get(_request: Request) -> JSONResponse:
 
 
 async def api_memory_save(request: Request) -> JSONResponse:
-    body = await request.json()
-    content = str(body.get("content", ""))
+    body, err = await _read_json_dict(request)
+    if err is not None or body is None:
+        return err or JSONResponse({"ok": False, "error": "请求无效"}, status_code=400)
+    if not isinstance(body.get("content"), str):
+        return JSONResponse({"ok": False, "error": "缺少记忆正文，原文件未修改"}, status_code=400)
+    content = body["content"]
     res = await asyncio.to_thread(save_user_memory, content)
     return JSONResponse(res)
 
 
 async def api_memory_append(request: Request) -> JSONResponse:
-    body = await request.json()
+    body, err = await _read_json_dict(request)
+    if err is not None or body is None:
+        return err or JSONResponse({"ok": False, "error": "请求无效"}, status_code=400)
     fact = str(body.get("fact", "")).strip()
     category = str(body.get("category", "手动添加")).strip() or "手动添加"
     res = await asyncio.to_thread(append_memory_fact, fact, category)
@@ -1256,8 +1450,10 @@ async def api_history_get(_request: Request) -> JSONResponse:
 
 
 async def api_history_clear(_request: Request) -> JSONResponse:
-    await asyncio.to_thread(clear_history)
-    state.orchestrator.clear_conversation_memory()
+    async with state.history_lock:
+        state.history_generation += 1
+        state.orchestrator.clear_conversation_memory()
+        await asyncio.to_thread(clear_history)
     await state.broadcast({"type": "history_cleared"})
     return JSONResponse({"ok": True})
 
@@ -1302,11 +1498,27 @@ async def _lifespan(_app: Starlette):
     finally:
         watcher_task.cancel()
         warmup_task.cancel()
+        if state._reconnect_task and not state._reconnect_task.done():
+            state._reconnect_task.cancel()
+        if state._ws_orphan_rec_task and not state._ws_orphan_rec_task.done():
+            state._ws_orphan_rec_task.cancel()
         for t in (watcher_task, warmup_task):
             try:
                 await t
-            except asyncio.CancelledError:
+            except (asyncio.CancelledError, Exception):
                 pass
+        try:
+            await state.stop_voice(broadcast_idle=False)
+        except Exception:
+            pass
+        try:
+            local_tts_manager.stop_speaking()
+        except Exception:
+            pass
+        try:
+            recording_audio_tap.cancel()
+        except Exception:
+            pass
 
 
 def _find_ffmpeg() -> str | None:
@@ -1331,32 +1543,50 @@ def _find_ffprobe() -> str | None:
 
 def _has_audio_stream(media_path: Path) -> bool:
     ffprobe_bin = _find_ffprobe()
-    if not ffprobe_bin:
+    if ffprobe_bin:
+        try:
+            proc = subprocess.run(
+                [
+                    ffprobe_bin,
+                    "-v",
+                    "error",
+                    "-select_streams",
+                    "a:0",
+                    "-show_entries",
+                    "stream=codec_type",
+                    "-of",
+                    "csv=p=0",
+                    str(media_path),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            return proc.returncode == 0 and "audio" in (proc.stdout or "").lower()
+        except Exception:
+            pass
+    # 无 ffprobe 时降级使用 ffmpeg -i 解析音轨信息，防止误判丢弃浏览器麦克风音轨
+    ffmpeg_bin = _find_ffmpeg()
+    if not ffmpeg_bin:
         return False
     try:
         proc = subprocess.run(
-            [
-                ffprobe_bin,
-                "-v",
-                "error",
-                "-select_streams",
-                "a:0",
-                "-show_entries",
-                "stream=codec_type",
-                "-of",
-                "csv=p=0",
-                str(media_path),
-            ],
+            [ffmpeg_bin, "-hide_banner", "-i", str(media_path)],
             capture_output=True,
-            text=True,
+            text=True, errors="replace",
             timeout=15,
         )
-        return proc.returncode == 0 and "audio" in (proc.stdout or "").lower()
+        return "audio:" in (proc.stderr or "").lower()
     except Exception:
         return False
 
 
-def _transcode_to_1080p_mp4(src_webm: Path, dst_mp4: Path, assistant_wav: Path | None = None) -> bool:
+def _transcode_to_1080p_mp4(
+    src_webm: Path,
+    dst_mp4: Path,
+    assistant_wav: Path | None = None,
+    duration_sec: float = 0.0,
+) -> bool:
     ffmpeg_bin = _find_ffmpeg()
     if not ffmpeg_bin:
         return False
@@ -1373,11 +1603,12 @@ def _transcode_to_1080p_mp4(src_webm: Path, dst_mp4: Path, assistant_wav: Path |
             "-i",
             str(assistant_wav),
             "-filter_complex",
-            "[0:a]volume=1.0[a0];[1:a]volume=1.0[a1];[a0][a1]amix=inputs=2:duration=first:normalize=0[aout]",
+            "[0:a]volume=1.0[a0];[1:a]volume=1.0[a1];[a0][a1]amix=inputs=2:duration=longest:normalize=0,apad[aout]",
             "-map",
             "0:v:0",
             "-map",
             "[aout]",
+            "-shortest",
             "-vf",
             vf,
             "-c:v",
@@ -1412,6 +1643,7 @@ def _transcode_to_1080p_mp4(src_webm: Path, dst_mp4: Path, assistant_wav: Path |
             "0:v:0",
             "-map",
             "1:a:0",
+            "-af", "apad",
             "-shortest",
             "-vf",
             vf,
@@ -1459,8 +1691,9 @@ def _transcode_to_1080p_mp4(src_webm: Path, dst_mp4: Path, assistant_wav: Path |
             "+faststart",
             str(dst_mp4),
         ]
+    timeout_sec = max(300, int(max(0.0, duration_sec) * 3.0) + 120)
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+        proc = subprocess.run(cmd, capture_output=True, timeout=timeout_sec)
         return proc.returncode == 0 and dst_mp4.exists() and dst_mp4.stat().st_size > 0
     except Exception:
         return False
@@ -1469,12 +1702,10 @@ def _transcode_to_1080p_mp4(src_webm: Path, dst_mp4: Path, assistant_wav: Path |
 async def api_recordings_start(_request: Request) -> JSONResponse:
     """开启后端双轨直采（麦克风人声 + 小贾语音，单调时间轴抗回声混音）。"""
     gw_mic = bool(state.gateway and state.gateway.is_running and getattr(state.gateway, "is_mic_active", False))
-    info = await asyncio.to_thread(
-        recording_audio_tap.start,
-        state.input_device,
-        state.headset_mode,
-        gw_mic,
-    )
+    try:
+        info = await asyncio.to_thread(recording_audio_tap.start, state.input_device, state.headset_mode, gw_mic)
+    except RuntimeError as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=409)
     return JSONResponse({
         "ok": True,
         "recording_id": info["recording_id"],
@@ -1485,44 +1716,72 @@ async def api_recordings_start(_request: Request) -> JSONResponse:
 
 async def api_recordings_cancel(request: Request) -> JSONResponse:
     """取消或中止录屏时立即释放后端独立麦克风流。"""
-    rec_id = ""
-    try:
-        body = await request.json()
-        rec_id = str(body.get("recording_id") or "").strip()
-    except Exception:
-        pass
+    body, err = await _read_json_dict(request)
+    if err is not None or body is None:
+        return err or JSONResponse({"ok": False}, status_code=400)
+    rec_id = str(body.get("recording_id") or "").strip()
+    if not rec_id:
+        return JSONResponse({"ok": False, "error": "缺少录屏编号"}, status_code=400)
     await asyncio.to_thread(recording_audio_tap.cancel, rec_id)
     return JSONResponse({"ok": True})
 
 
 async def api_recordings_upload(request: Request) -> JSONResponse:
-    """接收前端录屏 .webm 文件，混入后端直采双轨音频并转码为高清 1080P MP4。"""
-    form = await request.form()
-    upload = form.get("file")
-    recording_id = str(form.get("recording_id") or "").strip()
-    if upload is None or not hasattr(upload, "read"):
-        return JSONResponse({"ok": False, "error": "录屏文件缺失"}, status_code=400)
-    raw_bytes = await upload.read()
-    if not raw_bytes:
-        return JSONResponse({"ok": False, "error": "录屏内容为空"}, status_code=400)
-    rec_dir = PROJECT_ROOT / "data" / "recordings"
-    rec_dir.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now(TZ_SHANGHAI).strftime("%Y%m%d_%H%M%S")
-    tmp_webm = rec_dir / f"echo_rec_{stamp}.tmp.webm"
-    out_mp4 = rec_dir / f"echo_rec_{stamp}_1080p.mp4"
-    tmp_webm.write_bytes(raw_bytes)
-    assistant_wav, audio_stats = await asyncio.to_thread(recording_audio_tap.stop, recording_id, rec_dir)
-
+    """接收前端录屏 .webm 文件，混入后端直采双轨音频并转码为高清 1080P MP4；异常时确保释放麦克风并保留音轨。"""
+    recording_id = ""
+    tmp_webm: Path | None = None
     try:
-        ok_mp4 = await asyncio.to_thread(_transcode_to_1080p_mp4, tmp_webm, out_mp4, assistant_wav)
-    finally:
+        async with request.form(max_files=1, max_fields=8) as form:
+            upload = form.get("file")
+            recording_id = str(form.get("recording_id") or "").strip()
+            if upload is None or not hasattr(upload, "read"):
+                if recording_id:
+                    await asyncio.to_thread(recording_audio_tap.cancel, recording_id)
+                return JSONResponse({"ok": False, "error": "录屏文件缺失"}, status_code=400)
+
+            rec_dir = PROJECT_ROOT / "data" / "recordings"
+            rec_dir.mkdir(parents=True, exist_ok=True)
+            stamp = datetime.now(TZ_SHANGHAI).strftime("%Y%m%d_%H%M%S")
+            short_id = uuid.uuid4().hex[:10]
+            tmp_webm = rec_dir / f"echo_rec_{stamp}_{short_id}.tmp.webm"
+            out_mp4 = rec_dir / f"echo_rec_{stamp}_{short_id}_1080p.mp4"
+
+            max_rec_bytes = 2 * 1024 * 1024 * 1024  # 2GB 流式写入保护
+            written = 0
+            with tmp_webm.open("wb") as wf:
+                while True:
+                    chunk = await upload.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    written += len(chunk)
+                    if written > max_rec_bytes:
+                        raise ValueError("单次录屏文件超过 2GB 上限")
+                    wf.write(chunk)
+
+        if written <= 0:
+            tmp_webm.unlink(missing_ok=True)
+            if recording_id:
+                await asyncio.to_thread(recording_audio_tap.cancel, recording_id)
+            return JSONResponse({"ok": False, "error": "录屏内容为空"}, status_code=400)
+    except Exception as exc:
+        if tmp_webm is not None:
+            tmp_webm.unlink(missing_ok=True)
+        if recording_id:
+            await asyncio.to_thread(recording_audio_tap.cancel, recording_id)
+        return JSONResponse({"ok": False, "error": f"接收录屏失败：{exc}"}, status_code=400)
+
+    assistant_wav, audio_stats = None, {}
+    if recording_id:
+        assistant_wav, audio_stats = await asyncio.to_thread(recording_audio_tap.stop, recording_id, rec_dir)
+    dur_sec = float(audio_stats.get("duration_sec") or 0.0)
+    ok_mp4 = await asyncio.to_thread(_transcode_to_1080p_mp4, tmp_webm, out_mp4, assistant_wav, dur_sec)
+
+    has_audio = ok_mp4 and await asyncio.to_thread(_has_audio_stream, out_mp4)
+    if ok_mp4 and (assistant_wav is None or has_audio):
         if assistant_wav is not None:
             assistant_wav.unlink(missing_ok=True)
-
-    if ok_mp4:
         tmp_webm.unlink(missing_ok=True)
         size_mb = round(out_mp4.stat().st_size / (1024 * 1024), 2)
-        has_audio = await asyncio.to_thread(_has_audio_stream, out_mp4)
         has_mic = bool(audio_stats.get("has_mic"))
         has_asst = bool(audio_stats.get("has_assistant"))
         if has_mic and has_asst:
@@ -1547,18 +1806,30 @@ async def api_recordings_upload(request: Request) -> JSONResponse:
             }
         )
 
+    # 转码未成功（如未安装 FFmpeg 或长视频转码超时）：严禁删除唯一双轨 WAV 录音！与 WebM 并列保留
     out_mp4.unlink(missing_ok=True)
-    fallback_webm = rec_dir / f"echo_rec_{stamp}.webm"
+    fallback_webm = rec_dir / f"echo_rec_{stamp}_{short_id}.webm"
     tmp_webm.replace(fallback_webm)
+    saved_audio_path = ""
+    if assistant_wav is not None and assistant_wav.exists():
+        kept_wav = rec_dir / f"echo_rec_{stamp}_{short_id}_audio.wav"
+        try:
+            assistant_wav.replace(kept_wav)
+            saved_audio_path = str(kept_wav)
+        except Exception:
+            saved_audio_path = str(assistant_wav)
     size_mb = round(fallback_webm.stat().st_size / (1024 * 1024), 2)
+    audio_hint = f"，双轨录音已单独保留：{saved_audio_path}" if saved_audio_path else ""
     return JSONResponse(
         {
             "ok": True,
             "filename": fallback_webm.name,
             "path": str(fallback_webm),
+            "audio_path": saved_audio_path,
             "size_mb": size_mb,
             "format": "webm",
-            "message": f"录屏已保存（{size_mb} MB，未转码为 MP4）：{fallback_webm}",
+            "audio_stats": audio_stats,
+            "message": f"录屏已保存（{size_mb} MB，未转码为 MP4{audio_hint}）：{fallback_webm}",
         }
     )
 
@@ -1570,13 +1841,32 @@ async def api_recordings_open(_request: Request) -> JSONResponse:
     return JSONResponse({**res, "dir": str(rec_dir)})
 
 
+async def _reap_orphan_recording_if_no_clients() -> None:
+    """当所有浏览器标签页关闭且 20 秒内未重连时，自动释放遗留的后端录课麦克风流。"""
+    try:
+        await asyncio.sleep(20.0)
+        if not state.clients and recording_audio_tap.is_active:
+            await asyncio.to_thread(recording_audio_tap.cancel)
+    except asyncio.CancelledError:
+        return
+
+
 async def ws_endpoint(websocket: WebSocket) -> None:
+    origin_hdr = websocket.headers.get("origin", "")
+    host_hdr = websocket.headers.get("host", "")
+    sec_site = (websocket.headers.get("sec-fetch-site", "") or "").strip().lower()
+    if sec_site == "cross-site" or not _is_trusted_local_origin(origin_hdr, host_hdr):
+        await websocket.close(code=1008)
+        return
+
     await websocket.accept()
     state.loop = asyncio.get_running_loop()
     state.clients.add(websocket)
+    if state._ws_orphan_rec_task and not state._ws_orphan_rec_task.done():
+        state._ws_orphan_rec_task.cancel()
     try:
         await websocket.send_text(
-            json.dumps({"type": "status_sync", "status": state.get_status_payload()}, ensure_ascii=False)
+            json.dumps({"type": "status_sync", "status": await asyncio.to_thread(state.get_status_payload)}, ensure_ascii=False)
         )
         while True:
             raw = await websocket.receive_text()
@@ -1590,10 +1880,13 @@ async def ws_endpoint(websocket: WebSocket) -> None:
         pass
     finally:
         state.clients.discard(websocket)
+        if not state.clients and recording_audio_tap.is_active:
+            state._ws_orphan_rec_task = asyncio.create_task(_reap_orphan_recording_if_no_clients())
 
 
 routes = [
     Route("/", homepage),
+    Route("/api/health", api_health, methods=["GET"]),
     Route("/api/status", api_status, methods=["GET"]),
     Route("/api/devices", api_devices, methods=["GET"]),
     Route("/api/models", api_models, methods=["GET"]),
@@ -1640,7 +1933,11 @@ routes = [
     WebSocketRoute("/ws", ws_endpoint),
 ]
 
-app = Starlette(routes=routes, lifespan=_lifespan)
+app = Starlette(
+    routes=routes,
+    lifespan=_lifespan,
+    middleware=[Middleware(_LocalOriginCSRFMiddleware)],
+)
 
 
 def main() -> None:

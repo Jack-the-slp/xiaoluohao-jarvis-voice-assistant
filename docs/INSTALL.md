@@ -64,7 +64,7 @@
 
 ### 3. 接入纯本地文字大模型（Ollama / LM Studio，零 API 费用）
 
-如果你想完全离线运行文字问答与知识库总结：
+如需将文字推理发送到本机服务，可以按以下步骤配置。仅切换自定义接口时，默认混合模式仍允许联网搜索，也可能在接口失败时调用已配置的云端服务。
 
 1. **安装 Ollama**：前往 [https://ollama.com/](https://ollama.com/) 下载安装。
 2. **拉取适合你显卡的模型**（以常见 6–8GB 显存为例）：
@@ -77,6 +77,8 @@
    - **Base URL**：`http://127.0.0.1:11434/v1`（如用 LM Studio 默认为 `http://127.0.0.1:1234/v1`）。
    - **模型名称**：填入 `qwen3:4b`（需与本地已下载模型名一致）。
    - **API Key**：填 `ollama` 或留空，点击 **保存设置**。
+
+如需限制为本地文字推理，先准备好 Ollama 与模型。将 `config/settings.yaml` 下的 `models.reasoning.offline_fallback` 设成本机实际模型名（如 `qwen3:4b`），将 `.env` 的 `JARVIS_PRIVACY_MODE` 改为 `offline`，保留 `fast` 检索模式并重启。此时直接使用本机 Ollama 的 `/api/generate`，忽略自定义云端通道和自动联网选项，停用云端实时语音及云端音频转写。切回 `hybrid` 并重启可恢复。
 
 ---
 

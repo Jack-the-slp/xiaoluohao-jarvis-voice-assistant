@@ -83,6 +83,10 @@ def _frame_rms(sig: np.ndarray, hop: int) -> np.ndarray:
     return np.sqrt(np.mean(blocks * blocks, axis=1) + 1e-12)
 
 
+MAX_RECORDING_SEC = 4 * 3600.0
+MAX_RECORDING_CHUNKS = 240_000
+
+
 class RecordingAudioTap:
     """按真实单调时间轴直采麦克风与 Gemini Live / 本地 TTS 语音，并输出抗回声 24kHz mono WAV。"""
 
@@ -140,6 +144,7 @@ class RecordingAudioTap:
                 if self.is_active and not self._gateway_mic_active:
                     self.feed_mic_pcm16(bytes(indata), sample_rate=_sr)
 
+            stream = None
             try:
                 stream = sd.RawInputStream(
                     samplerate=sr,
@@ -154,6 +159,11 @@ class RecordingAudioTap:
                 self._standalone_mic_sr = sr
                 return True
             except Exception:
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
                 continue
         return False
 
@@ -164,6 +174,8 @@ class RecordingAudioTap:
         gateway_mic_active: bool = False,
     ) -> dict[str, Any]:
         with self._lock:
+            if self.is_active:
+                raise RuntimeError("已有录屏正在进行，请先结束当前录屏。")
             self._stop_standalone_mic_unlocked()
             self._recording_id = uuid.uuid4().hex[:12]
             self._started_at = time.perf_counter()
@@ -210,6 +222,8 @@ class RecordingAudioTap:
         with self._lock:
             if not self.is_active:
                 return
+            if len(self._assistant_chunks) >= MAX_RECORDING_CHUNKS or (now - self._started_at) > MAX_RECORDING_SEC:
+                return
             self._assistant_chunks.append((now, int(sample_rate or self.sample_rate), raw))
 
     def feed_float32(self, samples: np.ndarray, sample_rate: int) -> None:
@@ -229,10 +243,17 @@ class RecordingAudioTap:
             return
         now = time.perf_counter()
         raw = bytes(pcm_bytes[:usable])
-        with self._lock:
+        # PortAudio 的 stop() 会等待回调结束，回调不能反过来等待关闭线程持有的锁。
+        if not self._lock.acquire(blocking=False):
+            return
+        try:
             if not self.is_active:
                 return
+            if len(self._mic_chunks) >= MAX_RECORDING_CHUNKS or (now - self._started_at) > MAX_RECORDING_SEC:
+                return
             self._mic_chunks.append((now, int(sample_rate or 16000), raw))
+        finally:
+            self._lock.release()
 
     def cancel(self, recording_id: str = "") -> None:
         with self._lock:

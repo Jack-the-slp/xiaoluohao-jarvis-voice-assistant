@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+from contextlib import closing
 import json
 import os
+import sqlite3
+import time
+from pathlib import Path
 from typing import Any
 
 from src.common.config import load_settings, load_sources, resolve_path
 from src.common.observability import TraceContext, TraceLogger
 from src.common.privacy import redact_pii
+from src.data_pipeline.cleaner import normalize_timestamp
 from src.retrieval.bilingual import expand_query_for_books, has_chinese
 from src.retrieval.embedder import LocalEmbedder
 from src.retrieval.fts_store import FTSStore
@@ -18,12 +23,32 @@ from src.retrieval.vector_store import LocalVectorStore
 from src.retrieval.verifier import SourceLineVerifier
 
 
+def _normalize_opt_date(raw: str | None, end_of_day: bool = False) -> str | None:
+    """将外部传入的日期过滤参数归一化为标准东八区 ISO 字符串，拦截非法格式或 SQL 注入。"""
+    s = (raw or "").strip()
+    if not s:
+        return None
+    if end_of_day and len(s) <= 10 and ":" not in s:
+        s = f"{s} 23:59:59"
+    try:
+        iso_str, _ = normalize_timestamp(s)
+        return iso_str
+    except ValueError:
+        return None
+
+
 class DBSkillRouter:
     """供 MCP Server 与本地推理中枢共用的只读技能路由核心。"""
 
-    def __init__(self, mock_models: bool = False, lazy_models: bool = False) -> None:
-        self.settings = load_settings()
-        self.sources = load_sources()
+    def __init__(
+        self,
+        mock_models: bool = False,
+        lazy_models: bool = False,
+        root_dir: Path | None = None,
+    ) -> None:
+        self.root_dir = root_dir.resolve() if root_dir is not None else None
+        self.settings = load_settings(self.root_dir)
+        self.sources = load_sources(self.root_dir)
         self.redact_enabled = bool(self.settings["app"]["redact_pii_before_cloud"])
 
         embed_cfg = self.settings["models"]["embedding"]
@@ -38,8 +63,11 @@ class DBSkillRouter:
             mock_mode=mock_models,
             lazy_load=lazy_models,
         )
-        self.fts = FTSStore(resolve_path(paths["fts_db_path"]))
-        self.vec = LocalVectorStore(resolve_path(paths["lancedb_dir"]), dim=int(embed_cfg["truncate_dim"]))
+        self.fts = FTSStore(resolve_path(paths["fts_db_path"], self.root_dir))
+        self.vec = LocalVectorStore(
+            resolve_path(paths["lancedb_dir"], self.root_dir),
+            dim=int(embed_cfg["truncate_dim"]),
+        )
         self.reranker = LocalReranker(
             model_id=rerank_cfg["model_id"],
             load_in_4bit=bool(rerank_cfg["load_in_4bit"]),
@@ -47,12 +75,20 @@ class DBSkillRouter:
             mock_mode=mock_models,
             lazy_load=lazy_models,
         )
-        self.verifier = SourceLineVerifier(resolve_path(paths["raw_readonly_dir"]))
+        self.verifier = SourceLineVerifier(resolve_path(paths["raw_readonly_dir"], self.root_dir))
         self.engine = HybridSearchEngine(self.embedder, self.fts, self.vec, self.reranker, self.verifier)
         self.logger = TraceLogger(
-            resolve_path(paths["logs_dir"]),
+            resolve_path(paths["logs_dir"], self.root_dir),
             slow_threshold_sec=float(self.settings["observability"]["slow_query_threshold_sec"]),
         )
+        self._non_empty_cache: set[str] | None = None
+        self._non_empty_cache_ts: float = 0.0
+
+    def invalidate_caches(self) -> None:
+        """导入新资料或重建索引后，立即刷新非空源缓存与 LanceDB 表句柄。"""
+        self._non_empty_cache = None
+        self._non_empty_cache_ts = 0.0
+        self.vec.invalidate_cache()
 
     def list_enabled_sources(self) -> list[dict[str, Any]]:
         return [
@@ -83,18 +119,18 @@ class DBSkillRouter:
             return {"error": f"数据源未授权或未启用：{source_id}", "hits": []}
 
         src_cfg = self.sources[source_id]
-        cutoff = src_cfg["cutoff_time"]
+        cutoff = _normalize_opt_date(src_cfg["cutoff_time"]) or src_cfg["cutoff_time"]
+        norm_from = _normalize_opt_date(date_from, end_of_day=False)
+        norm_to = _normalize_opt_date(date_to, end_of_day=True)
 
-        # 强制拦截早于 cutoff_time 的越界时间请求
-        if date_from and date_from < cutoff:
+        if norm_from and norm_from < cutoff:
             if trace:
                 trace.add_audit("cutoff_clamped", {"source_id": source_id, "requested": date_from, "cutoff": cutoff})
-            date_from = cutoff
+            norm_from = cutoff
 
         if trace:
             trace.routed_sources.append(source_id)
 
-        # 中英跨语言检索词扩展：查英文原著 books 源时，自动把中文临床问题转为专业英文关键词
         effective_query = query
         if source_id == "books" and has_chinese(query):
             _expanded, en_terms = expand_query_for_books(query)
@@ -107,8 +143,8 @@ class DBSkillRouter:
             query=effective_query,
             source_types=[source_id],
             cutoff_time=cutoff,
-            date_from=date_from,
-            date_to=date_to,
+            date_from=norm_from,
+            date_to=norm_to,
             speaker=speaker,
             top_k_final=top_k,
             trace=trace,
@@ -128,16 +164,11 @@ class DBSkillRouter:
 
     def get_non_empty_source_ids(self, force: bool = False) -> set[str]:
         """快速查询当前 FTS 索引中实际存在数据的 source_type（60 秒缓存），跳过空源避免无效检索。"""
-        import sqlite3
-        import time
-
         now = time.perf_counter()
-        cache = getattr(self, "_non_empty_cache", None)
-        cache_ts = getattr(self, "_non_empty_cache_ts", 0.0)
-        if not force and cache is not None and (now - cache_ts) < 60.0:
-            return cache
+        if not force and self._non_empty_cache is not None and (now - self._non_empty_cache_ts) < 60.0:
+            return self._non_empty_cache
         try:
-            with sqlite3.connect(str(self.fts.db_path)) as conn:
+            with closing(sqlite3.connect(str(self.fts.db_path), timeout=10.0)) as conn:
                 rows = conn.execute("SELECT DISTINCT source_type FROM chunks_meta").fetchall()
                 result = {str(r[0]) for r in rows}
                 self._non_empty_cache = result
@@ -159,7 +190,6 @@ class DBSkillRouter:
     ) -> list[dict[str, Any]]:
         """跨多数据源合并查询 + 线程池并行召回 + 逐源 cutoff_time 校验 + 单次全局精排。"""
         from concurrent.futures import ThreadPoolExecutor
-        import time
         from src.retrieval.hybrid_search import rrf_fuse
 
         non_empty = self.get_non_empty_source_ids()
@@ -170,9 +200,12 @@ class DBSkillRouter:
         if not active_sids:
             return []
 
+        norm_from = _normalize_opt_date(date_from, end_of_day=False)
+        norm_to = _normalize_opt_date(date_to, end_of_day=True)
+
         for sid in active_sids:
-            cutoff = self.sources[sid]["cutoff_time"]
-            if date_from and date_from < cutoff and trace:
+            cutoff = _normalize_opt_date(self.sources[sid]["cutoff_time"]) or self.sources[sid]["cutoff_time"]
+            if norm_from and norm_from < cutoff and trace:
                 trace.add_audit("cutoff_clamped", {"source_id": sid, "requested": date_from, "cutoff": cutoff})
             if trace:
                 trace.routed_sources.append(sid)
@@ -207,14 +240,13 @@ class DBSkillRouter:
             return kept
 
         min_cutoff_zh = min((self.sources[s]["cutoff_time"] for s in zh_sids), default=None)
-        eff_from_zh = max(filter(None, [date_from, min_cutoff_zh]), default=None)
+        eff_from_zh = max(filter(None, [norm_from, min_cutoff_zh]), default=None)
         zh_pool_k = max(36, per_source_candidates * 3)
         en_pool_k = max(16, per_source_candidates * 2)
 
         fts_all: list[dict[str, Any]] = []
         vec_all: list[dict[str, Any]] = []
 
-        # 最多 4 个并行子任务：中文合并 FTS + 中文合并 VEC + 英文 books FTS + 英文 books VEC
         with ThreadPoolExecutor(max_workers=4) as pool_exec:
             futs = []
             if zh_sids:
@@ -225,7 +257,7 @@ class DBSkillRouter:
                         source_types=zh_sids,
                         cutoff_time=min_cutoff_zh,
                         date_from=eff_from_zh,
-                        date_to=date_to,
+                        date_to=norm_to,
                         speaker=speaker,
                         top_k=zh_pool_k,
                     ))
@@ -237,14 +269,14 @@ class DBSkillRouter:
                         source_types=zh_sids,
                         cutoff_time=min_cutoff_zh,
                         date_from=eff_from_zh,
-                        date_to=date_to,
+                        date_to=norm_to,
                         speaker=speaker,
                         top_k=zh_pool_k,
                     ))
                 )
             if has_books:
                 b_cutoff = self.sources["books"]["cutoff_time"]
-                b_from = max(filter(None, [date_from, b_cutoff]), default=None)
+                b_from = max(filter(None, [norm_from, b_cutoff]), default=None)
                 futs.append(
                     ("fts", pool_exec.submit(
                         self.fts.search,
@@ -252,7 +284,7 @@ class DBSkillRouter:
                         source_types=["books"],
                         cutoff_time=b_cutoff,
                         date_from=b_from,
-                        date_to=date_to,
+                        date_to=norm_to,
                         speaker=speaker,
                         top_k=en_pool_k,
                     ))
@@ -264,7 +296,7 @@ class DBSkillRouter:
                         source_types=["books"],
                         cutoff_time=b_cutoff,
                         date_from=b_from,
-                        date_to=date_to,
+                        date_to=norm_to,
                         speaker=speaker,
                         top_k=en_pool_k,
                     ))

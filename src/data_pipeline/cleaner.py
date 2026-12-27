@@ -1,4 +1,4 @@
-"""数据清洗、标准化打标与 5 分钟时间窗口去重。"""
+"""数据清洗、标准化打标与 5 分钟时间窗口去重（具备单行毒丸容错保护）。"""
 
 from __future__ import annotations
 
@@ -34,12 +34,55 @@ class CleanRecord:
     content_hash: str
 
 
-def normalize_timestamp(raw_ts: str) -> tuple[str, float]:
-    dt = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=TZ_SHANGHAI)
-    else:
-        dt = dt.astimezone(TZ_SHANGHAI)
+def normalize_timestamp(raw_ts: str, fallback_dt: datetime | None = None) -> tuple[str, float]:
+    """将 ISO / 斜杠日期 / Unix 时间戳统一为东八区 ISO 字符串，异常时支持 fallback_dt 兜底。"""
+    s = (raw_ts or "").strip()
+    dt: datetime | None = None
+
+    if s:
+        # 1) 10位秒或13位毫秒时间戳
+        if re.fullmatch(r"\d{10}(?:\.\d+)?", s):
+            try:
+                dt = datetime.fromtimestamp(float(s), TZ_SHANGHAI)
+            except (ValueError, OSError, OverflowError):
+                dt = None
+        elif re.fullmatch(r"\d{13}", s):
+            try:
+                dt = datetime.fromtimestamp(int(s) / 1000.0, TZ_SHANGHAI)
+            except (ValueError, OSError, OverflowError):
+                dt = None
+
+        # 2) 标准 ISO 8601
+        if dt is None:
+            try:
+                parsed = datetime.fromisoformat(s.replace("Z", "+00:00"))
+                dt = parsed.replace(tzinfo=TZ_SHANGHAI) if parsed.tzinfo is None else parsed.astimezone(TZ_SHANGHAI)
+            except ValueError:
+                dt = None
+
+        # 3) 常见中文/斜杠/非补零日期格式
+        if dt is None:
+            norm = (
+                s.replace("年", "-")
+                .replace("月", "-")
+                .replace("日", "")
+                .replace("/", "-")
+                .replace("T", " ")
+                .strip()
+            )
+            for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+                try:
+                    dt = datetime.strptime(norm, fmt).replace(tzinfo=TZ_SHANGHAI)
+                    break
+                except ValueError:
+                    continue
+
+    if dt is None:
+        if fallback_dt is not None:
+            dt = fallback_dt if fallback_dt.tzinfo else fallback_dt.replace(tzinfo=TZ_SHANGHAI)
+        else:
+            raise ValueError(f"无法解析时间戳：{raw_ts!r}")
+
     return dt.isoformat(), dt.timestamp()
 
 
@@ -55,37 +98,58 @@ def text_fingerprint(text: str) -> str:
     return hashlib.sha1(normalized.encode("utf-8")).hexdigest()[:16]
 
 
+def _read_lines_resilient(file_path: Path) -> list[str]:
+    for enc in ("utf-8-sig", "utf-8", "gb18030"):
+        try:
+            return file_path.read_text(encoding=enc).splitlines()
+        except UnicodeDecodeError:
+            continue
+    return file_path.read_text(encoding="utf-8", errors="replace").splitlines()
+
+
 def load_and_clean_jsonl(
     file_path: Path,
     raw_root: Path,
     source_type: str,
 ) -> list[CleanRecord]:
-    """读取原始 JSONL 文件，过滤噪声并严格保留 1-indexed 原始行号。"""
+    """读取原始 JSONL 文件，过滤噪声并严格保留 1-indexed 原始行号；单行损坏自动跳过不崩全库。"""
     rel_path = file_path.relative_to(raw_root).as_posix()
     records: list[CleanRecord] = []
-    with file_path.open("r", encoding="utf-8") as f:
-        for idx, line in enumerate(f, start=1):
-            raw = line.strip()
-            if not raw:
-                continue
+    try:
+        fallback_dt = datetime.fromtimestamp(file_path.stat().st_mtime, TZ_SHANGHAI)
+        lines = _read_lines_resilient(file_path)
+    except OSError as exc:
+        print(f"[Cleaner Warning] 跳过无法读取的文件 {rel_path}: {exc}")
+        return []
+
+    for idx, line in enumerate(lines, start=1):
+        raw = line.strip()
+        if not raw:
+            continue
+        try:
             item = json.loads(raw)
-            text = str(item.get("text", "")).strip()
-            if is_noise(text):
-                continue
-            iso_ts, epoch = normalize_timestamp(str(item["timestamp"]))
-            speaker = str(item.get("speaker") or "unknown").strip() or "unknown"
-            records.append(
-                CleanRecord(
-                    timestamp=iso_ts,
-                    epoch_sec=epoch,
-                    speaker=speaker,
-                    source_type=source_type,
-                    source_path=rel_path,
-                    line_no=idx,
-                    text=text,
-                    content_hash=text_fingerprint(text),
-                )
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(item, dict):
+            continue
+        text = str(item.get("text", "")).strip()
+        if is_noise(text):
+            continue
+        raw_ts = str(item.get("timestamp") or "").strip()
+        iso_ts, epoch = normalize_timestamp(raw_ts, fallback_dt=fallback_dt)
+        speaker = str(item.get("speaker") or "unknown").strip() or "unknown"
+        records.append(
+            CleanRecord(
+                timestamp=iso_ts,
+                epoch_sec=epoch,
+                speaker=speaker,
+                source_type=source_type,
+                source_path=rel_path,
+                line_no=idx,
+                text=text,
+                content_hash=text_fingerprint(text),
             )
+        )
     return records
 
 
@@ -105,7 +169,6 @@ def deduplicate_records(
             prev_idx = last_seen[key]
             prev = kept[prev_idx]
             if abs(rec.epoch_sec - prev.epoch_sec) <= window_sec:
-                # 保留时间更新、或出处路径更完整的记录
                 if rec.epoch_sec >= prev.epoch_sec and len(rec.source_path) >= len(prev.source_path):
                     kept[prev_idx] = rec
                 continue

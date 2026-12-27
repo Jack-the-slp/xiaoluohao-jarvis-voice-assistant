@@ -28,42 +28,48 @@ class SourceLineVerifier:
         self.raw_readonly_dir = raw_readonly_dir.resolve()
 
     def verify_hit(self, candidate: dict[str, Any]) -> VerifiedHit | None:
-        rel_path = candidate["source_path"]
+        rel_path = str(candidate.get("source_path") or "")
+        if not rel_path:
+            return None
         line_start = int(candidate["line_start"])
         line_end = int(candidate["line_end"])
 
-        target = (self.raw_readonly_dir / rel_path).resolve()
-        # 路径穿越防护：必须严格落在 raw_readonly 目录内
-        if not str(target).startswith(str(self.raw_readonly_dir)) or not target.exists():
+        try:
+            target = (self.raw_readonly_dir / rel_path).resolve()
+        except Exception:
+            return None
+        # 路径穿越防护：必须严格落在 raw_readonly 目录内（防同级目录前缀绕过）
+        if not target.is_relative_to(self.raw_readonly_dir) or not target.is_file():
             return None
 
         extracted: list[str] = []
-        with target.open("r", encoding="utf-8") as f:
-            for idx, raw_line in enumerate(f, start=1):
-                if idx < line_start:
-                    continue
-                if idx > line_end:
-                    break
-                raw = raw_line.strip()
-                if not raw:
-                    continue
-                try:
-                    obj = json.loads(raw)
-                    text = str(obj.get("text", "")).strip()
-                except json.JSONDecodeError:
-                    text = raw
-                if text and not is_noise(text):
-                    extracted.append(text)
+        try:
+            with target.open("r", encoding="utf-8", errors="replace") as f:
+                for idx, raw_line in enumerate(f, start=1):
+                    if idx < line_start:
+                        continue
+                    if idx > line_end:
+                        break
+                    raw = raw_line.strip()
+                    if not raw:
+                        continue
+                    try:
+                        obj = json.loads(raw)
+                        text = str(obj.get("text", "")).strip() if isinstance(obj, dict) else raw
+                    except json.JSONDecodeError:
+                        text = raw
+                    if text and not is_noise(text):
+                        extracted.append(text)
+        except OSError:
+            return None
 
         if not extracted:
             return None
 
-        # 校验原文区间内至少有一条非噪声记录命中，且 chunk 中保留的每条正文都来自原文件该行区间
         chunk_text = candidate.get("text", "")
         verified_lines = [seg for seg in extracted if seg in chunk_text]
         if not verified_lines:
             return None
-        # 去重保持原文件顺序
         deduped_verified = list(dict.fromkeys(verified_lines))
 
         citation = (

@@ -1524,17 +1524,53 @@
       color: #fff;
     }
 
+    .sidebar-dismiss { display: none; }
+    .app-shell, .main-stage { height: 100dvh; }
+    .composer .input { flex: 1; min-width: 0; }
+    #sendBtn { flex-shrink: 0; min-height: 42px; white-space: nowrap; }
+    .voice-strip-wrap { align-items: safe center; }
+    .main-stage.chat-collapsed .voice-strip-wrap { align-items: safe center; }
     @media (max-width: 960px) {
-      .app-shell { grid-template-columns: 1fr; }
-      .sidebar, #sidebarResizer, #stageResizer { display: none; }
-      .stage-body { grid-template-columns: 1fr; overflow-y: auto; }
-      .chat-pane { border-right: none; border-bottom: 1px solid var(--border); min-height: 46vh; }
-      .quick-grid { grid-template-columns: 1fr; }
+      .app-shell, .app-shell.sidebar-collapsed { grid-template-columns: minmax(0, 1fr); }
+      #sidebarResizer, #stageResizer, .app-shell.sidebar-collapsed .sidebar { display: none; }
+      .sidebar { position: fixed; inset: 0 auto 0 0; width: min(340px, 86vw); z-index: 48; background: var(--surface); }
+      .app-shell:not(.sidebar-collapsed) .sidebar-dismiss {
+        display: block; position: fixed; inset: 0; border: 0; z-index: 47; background: rgba(16,24,40,.3);
+      }
+      .topbar { padding: 8px 12px; gap: 6px; flex-shrink: 0; max-height: 28dvh; overflow: auto; }
+      .topbar-left, .topbar-right { flex-wrap: wrap; gap: 6px; }
+      .topbar .btn, .topbar .clickable, .voice-controls .btn, .mode-btn { min-height: 40px; }
+      .stage-body { grid-template-columns: minmax(0, 1fr); }
+      .main-stage:not(.chat-collapsed) .stage-body { grid-template-rows: minmax(0, 1fr) auto; }
+      .chat-pane { border-bottom: 1px solid var(--border); }
+      .chat-feed > * { flex-shrink: 0; }
+      .main-stage:not(.chat-collapsed) .voice-strip-wrap { padding: 6px 98px 8px 12px; max-height: 30dvh; }
+      .main-stage:not(.chat-collapsed) .voice-hero { max-width: none; flex-direction: row; gap: 10px; padding: 0; }
+      .main-stage:not(.chat-collapsed) #orbCanvas { width: 108px; height: 108px; }
+      .main-stage:not(.chat-collapsed) .stage-avatar { width: 52px; height: 52px; }
+      .main-stage:not(.chat-collapsed) .voice-text-block { display: none; }
+      .voice-controls { padding: 6px; gap: 6px; }
+      .floating-cam { --cam-size: 58px; right: 18px; bottom: 16px; }
+      .quick-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .composer .select { max-width: 27vw; }
+    }
+    @media (max-width: 640px), (max-width: 960px) and (max-height: 650px) {
+      .main-stage:not(.chat-collapsed) .voice-left { display: none; }
+      .main-stage:not(.chat-collapsed) .voice-strip-wrap { padding: 6px; }
+      .quick-grid { grid-template-columns: minmax(0, 1fr); }
+      .floating-cam:not(.is-recording):not(.cam-preview-on) { display: none; }
+      .chat-feed { padding: 12px; }
+      .composer-wrap { padding: 6px; }
+      .mode-btn, .voice-controls .btn { padding: 5px 8px; }
+      .main-stage.chat-collapsed .voice-controls { border-radius: 18px; }
+      .topbar-left, .topbar-right { flex-wrap: nowrap; overflow-x: auto; width: 100%; }
+      .topbar-left > *, .topbar-right > * { flex-shrink: 0; white-space: nowrap; }
     }
   </style>
 </head>
 <body>
   <div class="app-shell" id="appShell">
+    <button class="sidebar-dismiss" type="button" aria-label="关闭知识库侧栏" onclick="applySidebarCollapsed(true)"></button>
     <!-- 左侧知识库与待办 -->
     <aside class="sidebar">
       <div class="brand">
@@ -2130,7 +2166,8 @@
         .replace(/&/g, '&amp;')
         .replace(/</g, '&lt;')
         .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;');
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
     }
 
     // ---------------- 主题切换 ----------------
@@ -2154,7 +2191,8 @@
       if (!shell || !btn) return;
       shell.classList.toggle('sidebar-collapsed', Boolean(collapsed));
       btn.textContent = collapsed ? '» 知识库' : '« 收起知识库';
-      localStorage.setItem('echo_sidebar_collapsed', collapsed ? '1' : '0');
+      btn.setAttribute('aria-expanded', String(!collapsed));
+      if (!compactLayout.matches) localStorage.setItem('echo_sidebar_collapsed', collapsed ? '1' : '0');
       setTimeout(() => {
         if (typeof resizeAmbient === 'function') {
           try { resizeAmbient(); } catch (_e) {}
@@ -2186,7 +2224,10 @@
       applyChatCollapsed(!stage.classList.contains('chat-collapsed'));
     }
 
-    applySidebarCollapsed(localStorage.getItem('echo_sidebar_collapsed') === '1');
+    const compactLayout = window.matchMedia('(max-width: 960px)');
+    const resetSidebar = () => applySidebarCollapsed(compactLayout.matches || localStorage.getItem('echo_sidebar_collapsed') === '1');
+    compactLayout.addEventListener('change', resetSidebar);
+    resetSidebar();
     applyChatCollapsed(localStorage.getItem('echo_chat_collapsed') === '1');
 
     // ---------------- 三栏左右拖动调宽与布局记忆 ----------------
@@ -3531,6 +3572,7 @@
         extra.webResults.forEach((r) => {
           const a = document.createElement('a');
           a.className = 'web-link-card';
+          if (!/^https?:\/\//i.test(r.url || '')) return;
           a.href = r.url;
           a.target = '_blank';
           a.rel = 'noopener noreferrer';
@@ -3836,6 +3878,7 @@
         if (!data.ok) {
           appendMessage('system', data.error || '请求失败');
         } else {
+          if (data.discarded) return;
           const r = data.result;
           const act = r.action_result || {};
           if (data.usage) renderUsage(data.usage);
@@ -4150,10 +4193,10 @@
         retrieval_mode: $('setRetrievalMode').value,
         auto_web_fallback: $('setAutoWebFallback').checked,
         auto_watch_inbox: $('setAutoWatchInbox').checked,
-        tts_engine: 'gemini',
+        tts_engine: $('setTtsEngine').value,
         kokoro_voice: $('setKokoroVoice').value,
         gemini_voice: $('setGeminiVoice').value,
-        auto_speak_replies: false,
+        auto_speak_replies: $('setAutoSpeakReplies').checked,
         input_device: $('setInputDevice').value,
         output_device: $('setOutputDevice').value,
       };
@@ -4167,6 +4210,8 @@
         applyStatus(data.status);
         closeModal('settingsModal');
         appendMessage('system', '设置已保存到本地 .env 并立即生效。');
+      } else {
+        appendMessage('system', data.error || '未能保存设置。');
       }
     }
 
@@ -4507,7 +4552,7 @@
 
     function renderPopoverItem(label, active, patch, closeAfter = true) {
       const check = active ? `<span class="qp-item-check">✓</span>` : '';
-      return `<button type="button" class="qp-item${active ? ' active' : ''}" onclick='quickUpdateSetting(${JSON.stringify(patch)}, ${closeAfter})'><span class="qp-item-label">${escapeHtml(label)}</span>${check}</button>`;
+      return `<button type="button" class="qp-item${active ? ' active' : ''}" onclick='quickUpdateSetting(${escapeHtml(JSON.stringify(patch))}, ${closeAfter})'><span class="qp-item-label">${escapeHtml(label)}</span>${check}</button>`;
     }
 
     function renderTextModelPopover() {
@@ -5074,7 +5119,8 @@
             throw new Error((data && data.error) || '上传失败');
           }
         } catch (err) {
-          // 兜底：本地直接触发浏览器下载，绝不丢失录像
+          cancelBackendRec(recIdToUpload);
+          // 后台异常时保留浏览器原始视频。
           const url = URL.createObjectURL(blob);
           const a = document.createElement('a');
           a.href = url;
@@ -5220,6 +5266,13 @@
         try {
           const sResp = await fetch('/api/recordings/start', { method: 'POST' });
           const sData = await sResp.json();
+          if (sResp.status === 409) {
+            cleanupSessionMedia(session);
+            recPhase = 'idle';
+            resetRecUi();
+            appendMessage('system', sData.error || '已有录屏正在进行。');
+            return;
+          }
           if (sData && sData.ok) {
             if (sData.recording_id) session.recordingId = sData.recording_id;
             backendMicOk = Boolean(sData.backend_mic);

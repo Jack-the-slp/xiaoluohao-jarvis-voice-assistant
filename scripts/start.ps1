@@ -15,14 +15,14 @@ if (-not (Test-Path $VenvPy)) {
 
 # 若服务已在运行，直接打开浏览器即可
 try {
-    $null = Invoke-RestMethod -Uri "http://127.0.0.1:8765/api/status" -TimeoutSec 2
+    $null = Invoke-RestMethod -Uri "http://127.0.0.1:8765/api/health" -TimeoutSec 2
     Write-Host "检测到服务已在运行，正在打开界面..." -ForegroundColor Green
     Start-Process $Url
     exit 0
 } catch {}
 
 Write-Host "正在启动 小螺号-贾维斯 语音小助手 ($Url) ..." -ForegroundColor Cyan
-$proc = Start-Process -FilePath $VenvPy -ArgumentList "-m", "src.gui.app", "--host", "127.0.0.1", "--port", "8765" -WorkingDirectory $ProjectRoot -PassThru
+$proc = Start-Process -FilePath $VenvPy -ArgumentList "-m", "src.gui.app", "--host", "127.0.0.1", "--port", "8765" -WorkingDirectory $ProjectRoot -WindowStyle Hidden -PassThru
 
 $ready = $false
 for ($i = 0; $i -lt 30; $i++) {
@@ -33,7 +33,7 @@ for ($i = 0; $i -lt 30; $i++) {
         exit 1
     }
     try {
-        $null = Invoke-RestMethod -Uri "http://127.0.0.1:8765/api/status" -TimeoutSec 2
+        $null = Invoke-RestMethod -Uri "http://127.0.0.1:8765/api/health" -TimeoutSec 2
         $ready = $true
         break
     } catch {}

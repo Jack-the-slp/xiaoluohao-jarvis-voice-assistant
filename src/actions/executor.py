@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 import urllib.parse
 import uuid
 import webbrowser
@@ -16,7 +17,7 @@ from typing import Any
 
 import httpx
 
-from src.common.config import PROJECT_ROOT, resolve_path
+from src.common.config import PROJECT_ROOT
 
 TZ_SHANGHAI = timezone(timedelta(hours=8))
 
@@ -35,6 +36,15 @@ _APP_ALIASES: dict[str, list[str]] = {
     "edge": ["cmd", "/c", "start", "", "msedge"],
     "设置": ["cmd", "/c", "start", "", "ms-settings:"],
 }
+
+# 禁止通过 open_target 无确认直接执行的脚本/可执行后缀
+_BLOCKED_EXEC_EXTS = frozenset(
+    {
+        ".exe", ".bat", ".cmd", ".ps1", ".vbs", ".vbe", ".js", ".jse",
+        ".wsf", ".wsh", ".msi", ".msp", ".scr", ".com", ".pif", ".hta",
+        ".reg", ".dll", ".cpl", ".jar", ".lnk",
+    }
+)
 
 _FILE_CATEGORY_MAP: dict[str, str] = {
     ".pdf": "文档_PDF",
@@ -79,56 +89,67 @@ class JarvisActionExecutor:
         self.notes_dir = self.root / "data" / "notes"
         self.notes_dir.mkdir(parents=True, exist_ok=True)
         self.todos_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
         self._pending_actions: dict[str, dict[str, Any]] = {}
 
     # ---------------- 待办管理 ----------------
 
-    def list_todos(self) -> list[dict[str, Any]]:
+    def _read_todos_unlocked(self) -> list[dict[str, Any]]:
         if not self.todos_path.exists():
             return []
         try:
-            data = json.loads(self.todos_path.read_text(encoding="utf-8"))
-            return data if isinstance(data, list) else []
+            data = json.loads(self.todos_path.read_text(encoding="utf-8", errors="replace"))
+            return [x for x in data if isinstance(x, dict)] if isinstance(data, list) else []
         except Exception:
             return []
 
-    def _save_todos(self, items: list[dict[str, Any]]) -> None:
-        self.todos_path.write_text(
+    def _save_todos_unlocked(self, items: list[dict[str, Any]]) -> None:
+        self.todos_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = self.todos_path.with_suffix(".json.tmp")
+        tmp_path.write_text(
             json.dumps(items, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
+        tmp_path.replace(self.todos_path)
+
+    def list_todos(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return self._read_todos_unlocked()
 
     def add_todo(self, content: str, due_time: str = "") -> dict[str, Any]:
-        clean = content.strip()
+        clean = (content or "").strip()
         if not clean:
             return {"ok": False, "error": "待办内容不能为空"}
-        items = self.list_todos()
         todo = {
             "id": f"td_{uuid.uuid4().hex[:8]}",
             "content": clean,
-            "due_time": due_time.strip(),
+            "due_time": (due_time or "").strip(),
             "done": False,
             "created_at": _now_iso(),
         }
-        items.insert(0, todo)
-        self._save_todos(items)
+        with self._lock:
+            items = self._read_todos_unlocked()
+            items.insert(0, todo)
+            self._save_todos_unlocked(items)
         return {"ok": True, "todo": todo, "message": f"已记下待办：{clean}"}
 
     def toggle_todo(self, todo_id: str, done: bool | None = None) -> dict[str, Any]:
-        items = self.list_todos()
-        for item in items:
-            if item.get("id") == todo_id:
-                item["done"] = (not item.get("done", False)) if done is None else bool(done)
-                self._save_todos(items)
-                return {"ok": True, "todo": item}
+        with self._lock:
+            items = self._read_todos_unlocked()
+            for item in items:
+                if item.get("id") == todo_id:
+                    item["done"] = (not item.get("done", False)) if done is None else bool(done)
+                    self._save_todos_unlocked(items)
+                    return {"ok": True, "todo": dict(item)}
         return {"ok": False, "error": f"未找到待办：{todo_id}"}
 
     def delete_todo(self, todo_id: str) -> dict[str, Any]:
-        items = self.list_todos()
-        new_items = [i for i in items if i.get("id") != todo_id]
-        if len(new_items) == len(items):
-            return {"ok": False, "error": f"未找到待办：{todo_id}"}
-        self._save_todos(new_items)
+        with self._lock:
+            items = self._read_todos_unlocked()
+            new_items = [i for i in items if i.get("id") != todo_id]
+            if len(new_items) == len(items):
+                return {"ok": False, "error": f"未找到待办：{todo_id}"}
+            self._save_todos_unlocked(new_items)
         return {"ok": True, "deleted": todo_id}
 
     # ---------------- 笔记保存 ----------------
@@ -137,7 +158,7 @@ class JarvisActionExecutor:
         safe_title = re.sub(r'[\\/:*?"<>|]+', "_", (title or "随手笔记").strip())[:50] or "随手笔记"
         stamp = datetime.now(TZ_SHANGHAI).strftime("%Y%m%d_%H%M%S")
         file_path = self.notes_dir / f"{stamp}_{safe_title}.md"
-        body = f"# {title or safe_title}\n\n> 记录时间：{_now_iso()}\n\n{content.strip()}\n"
+        body = f"# {title or safe_title}\n\n> 记录时间：{_now_iso()}\n\n{(content or '').strip()}\n"
         file_path.write_text(body, encoding="utf-8")
         return {
             "ok": True,
@@ -149,7 +170,7 @@ class JarvisActionExecutor:
     # ---------------- 网页搜索 ----------------
 
     def search_web(self, query: str, open_in_browser: bool = False, max_results: int = 5) -> dict[str, Any]:
-        q = query.strip()
+        q = (query or "").strip()
         if not q:
             return {"ok": False, "error": "搜索关键词不能为空", "results": []}
 
@@ -157,7 +178,6 @@ class JarvisActionExecutor:
         search_url = f"https://www.bing.com/search?q={encoded}"
         results: list[dict[str, str]] = []
 
-        # 优先抓取轻量摘要（DuckDuckGo HTML / Bing RSS），失败时优雅降级为直接提供搜索链接
         try:
             headers = {
                 "User-Agent": (
@@ -179,10 +199,13 @@ class JarvisActionExecutor:
                     title_el = item.find("title")
                     link_el = item.find("link")
                     desc_el = item.find("description")
+                    url_val = (link_el.text or "").strip() if link_el is not None else ""
+                    if not url_val.lower().startswith(("http://", "https://")):
+                        continue
                     results.append(
                         {
                             "title": (title_el.text or "").strip() if title_el is not None else "",
-                            "url": (link_el.text or "").strip() if link_el is not None else "",
+                            "url": url_val,
                             "snippet": (desc_el.text or "").strip() if desc_el is not None else "",
                         }
                     )
@@ -211,12 +234,12 @@ class JarvisActionExecutor:
     # ---------------- 打开网页 / 文件夹 / 日常软件 ----------------
 
     def open_target(self, target: str) -> dict[str, Any]:
-        raw = target.strip()
+        raw = (target or "").strip()
         if not raw:
             return {"ok": False, "error": "目标不能为空"}
 
         lower = raw.lower()
-        # 1) 网页链接
+        # 1) 网页链接（仅限 http/https）
         if lower.startswith(("http://", "https://")):
             webbrowser.open(raw)
             return {"ok": True, "kind": "url", "target": raw, "message": f"已在浏览器打开：{raw}"}
@@ -227,11 +250,17 @@ class JarvisActionExecutor:
             subprocess.Popen(cmd, shell=False)
             return {"ok": True, "kind": "app", "target": raw, "message": f"已启动：{raw}"}
 
-        # 3) 本机存在的文件夹或文件
+        # 3) 本机存在的文件夹或安全文档文件（拦截可执行程序与脚本）
         path = Path(raw).expanduser()
         if path.exists():
-            os.startfile(str(path))  # type: ignore[attr-defined]
-            return {"ok": True, "kind": "path", "target": str(path), "message": f"已打开：{path}"}
+            resolved = path.resolve()
+            if resolved.is_file() and resolved.suffix.lower() in _BLOCKED_EXEC_EXTS:
+                return {
+                    "ok": False,
+                    "error": f"出于安全保护，禁止直接执行脚本或程序文件（{resolved.suffix}）：{resolved.name}",
+                }
+            os.startfile(str(resolved))  # type: ignore[attr-defined]
+            return {"ok": True, "kind": "path", "target": str(resolved), "message": f"已打开：{resolved}"}
 
         # 4) 常见网站简称
         shortcuts = {
@@ -254,17 +283,37 @@ class JarvisActionExecutor:
     # ---------------- 文件整理（先生成预演提案，二次确认后执行） ----------------
 
     def _is_protected_path(self, target: Path) -> bool:
-        resolved = target.resolve()
-        if str(resolved).lower().startswith(str(self.raw_readonly_dir).lower()):
+        try:
+            resolved = target.resolve()
+        except Exception:
             return True
-        # 保护 Windows 系统目录
-        sys_roots = [Path("C:/Windows"), Path("C:/Program Files"), Path("C:/Program Files (x86)")]
-        for sr in sys_roots:
+
+        # 严禁整理磁盘根目录（如 C:\ 或 D:\）或用户主目录本身
+        if resolved.parent == resolved:
+            return True
+        try:
+            if resolved == Path.home().resolve():
+                return True
+        except Exception:
+            pass
+
+        # 保护项目自身目录（含 .env、src、data/raw_readonly 等）以及共享 AI-Context 目录
+        protected_trees = [
+            self.root,
+            self.raw_readonly_dir,
+            Path("C:/Windows"),
+            Path("C:/Program Files"),
+            Path("C:/Program Files (x86)"),
+            Path("C:/ProgramData"),
+            Path.home() / "AI-Context",
+        ]
+        for pt in protected_trees:
             try:
-                if str(resolved).lower().startswith(str(sr.resolve()).lower()):
+                rp = pt.resolve()
+                if resolved == rp or resolved.is_relative_to(rp) or rp.is_relative_to(resolved):
                     return True
             except Exception:
-                pass
+                continue
         return False
 
     def propose_organize_directory(self, directory: str, strategy: str = "by_type") -> dict[str, Any]:
@@ -273,7 +322,7 @@ class JarvisActionExecutor:
         if not dir_path.exists() or not dir_path.is_dir():
             return {"ok": False, "error": f"目录不存在或不是文件夹：{directory}"}
         if self._is_protected_path(dir_path):
-            return {"ok": False, "error": "该目录受只读/系统安全保护，禁止整理。"}
+            return {"ok": False, "error": "该目录受项目/只读/系统安全保护，禁止整理。"}
 
         plan: list[dict[str, str]] = []
         for entry in sorted(dir_path.iterdir()):
@@ -306,7 +355,8 @@ class JarvisActionExecutor:
             "created_at": _now_iso(),
             "summary": f"计划将 {len(plan)} 个文件按{'月份' if strategy == 'by_month' else '类型'}归类到子文件夹（不删除任何文件）。",
         }
-        self._pending_actions[action_id] = proposal
+        with self._lock:
+            self._pending_actions[action_id] = proposal
         return {
             "ok": True,
             "needs_confirmation": True,
@@ -326,27 +376,31 @@ class JarvisActionExecutor:
             "created_at": _now_iso(),
             "summary": f"目标：{target}｜内容：{content[:120]}",
         }
-        self._pending_actions[action_id] = proposal
+        with self._lock:
+            self._pending_actions[action_id] = proposal
         return {
             "ok": True,
             "needs_confirmation": True,
-            "proposal": proposal,
+            "proposal": dict(proposal),
             "message": "已生成待确认动作卡片，请你在界面确认。",
         }
 
     def list_pending_actions(self) -> list[dict[str, Any]]:
-        return [
-            {k: v for k, v in p.items() if k != "full_plan"}
-            for p in self._pending_actions.values()
-            if p.get("status") == "pending"
-        ]
+        with self._lock:
+            return [
+                {k: v for k, v in p.items() if k != "full_plan"}
+                for p in self._pending_actions.values()
+                if p.get("status") == "pending"
+            ]
 
     def confirm_action(self, action_id: str) -> dict[str, Any]:
-        proposal = self._pending_actions.get(action_id)
-        if not proposal:
-            return {"ok": False, "error": f"未找到待确认动作：{action_id}"}
-        if proposal.get("status") != "pending":
-            return {"ok": False, "error": f"动作已处理（当前状态：{proposal.get('status')}）"}
+        with self._lock:
+            proposal = self._pending_actions.get(action_id)
+            if not proposal:
+                return {"ok": False, "error": f"未找到待确认动作：{action_id}"}
+            if proposal.get("status") != "pending":
+                return {"ok": False, "error": f"动作已处理（当前状态：{proposal.get('status')}）"}
+            proposal["status"] = "executing"
 
         atype = proposal["action_type"]
         if atype == "organize_directory":
@@ -367,7 +421,8 @@ class JarvisActionExecutor:
                     moved += 1
                 except Exception as exc:
                     errors.append(f"{src.name}: {exc}")
-            proposal["status"] = "executed"
+            with self._lock:
+                proposal["status"] = "executed"
             return {
                 "ok": True,
                 "action_id": action_id,
@@ -379,11 +434,12 @@ class JarvisActionExecutor:
 
         if atype == "save_note":
             res = self.save_note(proposal.get("target", "随手笔记"), proposal.get("content", ""))
-            proposal["status"] = "executed"
+            with self._lock:
+                proposal["status"] = "executed"
             return {**res, "action_id": action_id}
 
-        # 其他外部动作（如发消息草稿）：标记为已确认并复制到可手动发送状态
-        proposal["status"] = "confirmed"
+        with self._lock:
+            proposal["status"] = "confirmed"
         return {
             "ok": True,
             "action_id": action_id,
@@ -391,8 +447,11 @@ class JarvisActionExecutor:
         }
 
     def cancel_action(self, action_id: str) -> dict[str, Any]:
-        proposal = self._pending_actions.get(action_id)
-        if not proposal:
-            return {"ok": False, "error": f"未找到待确认动作：{action_id}"}
-        proposal["status"] = "cancelled"
+        with self._lock:
+            proposal = self._pending_actions.get(action_id)
+            if not proposal:
+                return {"ok": False, "error": f"未找到待确认动作：{action_id}"}
+            if proposal.get("status") not in ("pending",):
+                return {"ok": False, "error": f"动作已处理（当前状态：{proposal.get('status')}）"}
+            proposal["status"] = "cancelled"
         return {"ok": True, "action_id": action_id, "message": "已取消该操作。"}

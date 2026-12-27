@@ -1,7 +1,8 @@
-"""SQLite FTS5 本地关键词全文检索引擎（零常驻内存，支持中文分词）。"""
+"""SQLite FTS5 本地关键词全文检索引擎（零常驻内存，WAL 并发安全，支持中文分词）。"""
 
 from __future__ import annotations
 
+from contextlib import closing
 import re
 import sqlite3
 from pathlib import Path
@@ -24,7 +25,7 @@ _STOPWORDS = frozenset(
         "怎么", "如何", "为什么", "为何", "哪个", "哪些", "里面", "关于", "有关", "解释", "说说", "讲讲", "聊聊",
         "介绍", "说明", "总结", "展开", "详细", "简单", "简洁", "概要", "核心", "区别", "方法", "意思", "内容",
         "问题", "情况", "时候", "可以", "能", "会", "要", "想", "需要", "应该", "有没有", "能不能", "是不是",
-        "the", "is", "are", "was", "were", "a", "an", "of", "in", "on", "to", "for", "with", "and", "or", "by",
+        "the", "is", "are", "was", "were", "an", "of", "to", "for", "with", "and", "or", "by",
         "how", "what", "why", "when", "where", "which", "please", "help", "me", "explain", "about",
     }
 )
@@ -32,17 +33,19 @@ _STOPWORDS = frozenset(
 
 def tokenize_zh(text: str) -> str:
     """将中文切分为空格分隔的词元供 SQLite FTS5 索引。"""
+    clean_input = (text or "").replace("\x00", " ")
     if jieba is not None:
-        return " ".join(tok.strip() for tok in jieba.cut_for_search(text) if tok.strip())
-    # 无 jieba 时的双字/英文降级分词
-    tokens = re.findall(r"[A-Za-z0-9_]+|[\u4e00-\u9fff]", text)
+        return " ".join(tok.strip() for tok in jieba.cut_for_search(clean_input) if tok.strip())
+    tokens = re.findall(r"[A-Za-z0-9_]+|[\u4e00-\u9fff]", clean_input)
     bigrams = [tokens[i] + tokens[i + 1] for i in range(len(tokens) - 1)]
     return " ".join(tokens + bigrams)
 
 
 def extract_fts_query_tokens(query: str, max_tokens: int = 16) -> list[str]:
-    """过滤口语停用词并优先保留 2 字以上专业术语，避免 FTS5 被闲聊词截断或污染。"""
-    raw_tokens = [t.strip() for t in tokenize_zh(query).split() if t.strip()]
+    """过滤口语停用词并优先保留 2 字以上专业术语，同时保留字母+中文组合（如 A型/B组）。"""
+    clean_q = (query or "").replace("\x00", " ")
+    compound_terms = re.findall(r"[A-Za-z0-9]+[\u4e00-\u9fff]{1,3}", clean_q)
+    raw_tokens = [*compound_terms, *(t.strip() for t in tokenize_zh(clean_q).split() if t.strip())]
     filtered: list[str] = []
     seen: set[str] = set()
     for t in raw_tokens:
@@ -52,13 +55,11 @@ def extract_fts_query_tokens(query: str, max_tokens: int = 16) -> list[str]:
         low = clean.lower()
         if low in seen or low in _STOPWORDS:
             continue
-        # 过滤纯标点符号
         if not re.search(r"[A-Za-z0-9\u4e00-\u9fff]", clean):
             continue
         seen.add(low)
         filtered.append(clean)
 
-    # 若过滤后为空，退回原始非空词元确保不漏查
     if not filtered:
         for t in raw_tokens:
             clean = t.replace('"', "").strip()
@@ -66,7 +67,6 @@ def extract_fts_query_tokens(query: str, max_tokens: int = 16) -> list[str]:
                 seen.add(clean.lower())
                 filtered.append(clean)
 
-    # 优先保留长专业术语（>=2 字符），再补单字
     filtered.sort(key=lambda s: (0 if len(s) >= 2 else 1, -len(s)))
     return filtered[:max_tokens]
 
@@ -78,14 +78,17 @@ class FTSStore:
         self._init_db()
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.db_path))
+        conn = sqlite3.connect(str(self.db_path), timeout=15.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA cache_size = -65536")
         conn.execute("PRAGMA temp_store = MEMORY")
+        conn.execute("PRAGMA busy_timeout = 15000")
         return conn
 
     def _init_db(self) -> None:
-        with self._connect() as conn:
+        with closing(self._connect()) as conn, conn:
+            conn.execute("PRAGMA journal_mode = WAL")
+            conn.execute("PRAGMA synchronous = NORMAL")
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS chunks_meta (
@@ -100,6 +103,8 @@ class FTSStore:
                     tier TEXT NOT NULL,
                     text TEXT NOT NULL
                 );
+                CREATE INDEX IF NOT EXISTS idx_chunks_meta_source_ts
+                    ON chunks_meta(source_type, timestamp_end);
                 CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
                     chunk_id UNINDEXED,
                     tokenized_text
@@ -109,30 +114,35 @@ class FTSStore:
 
     def replace_all_chunks(self, chunks: Sequence[Chunk]) -> int:
         """全量重平衡时原子替换索引，彻底清除已删/改名源文件的过期 Chunk。"""
-        with self._connect() as conn:
+        with closing(self._connect()) as conn, conn:
             conn.execute("DELETE FROM chunks_fts")
             conn.execute("DELETE FROM chunks_meta")
-            for c in chunks:
-                conn.execute(
+            if chunks:
+                conn.executemany(
                     """
                     INSERT OR REPLACE INTO chunks_meta (
                         chunk_id, source_type, source_path, line_start, line_end,
                         timestamp_start, timestamp_end, speakers, tier, text
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (
-                        c.chunk_id, c.source_type, c.source_path, c.line_start, c.line_end,
-                        c.timestamp_start, c.timestamp_end, c.speakers, c.tier, c.text,
-                    ),
+                    [
+                        (
+                            c.chunk_id, c.source_type, c.source_path, c.line_start, c.line_end,
+                            c.timestamp_start, c.timestamp_end, c.speakers, c.tier, c.text,
+                        )
+                        for c in chunks
+                    ],
                 )
-                conn.execute(
+                conn.executemany(
                     "INSERT INTO chunks_fts (chunk_id, tokenized_text) VALUES (?, ?)",
-                    (c.chunk_id, tokenize_zh(c.text)),
+                    [(c.chunk_id, tokenize_zh(c.text)) for c in chunks],
                 )
         return len(chunks)
 
     def upsert_chunks(self, chunks: Sequence[Chunk]) -> int:
-        with self._connect() as conn:
+        if not chunks:
+            return 0
+        with closing(self._connect()) as conn, conn:
             for c in chunks:
                 conn.execute("DELETE FROM chunks_fts WHERE chunk_id = ?", (c.chunk_id,))
                 conn.execute(
@@ -192,27 +202,34 @@ class FTSStore:
             base_where.append(f"m.tier IN ({placeholders})")
             base_params.extend(tiers)
 
-        where_sql = f"WHERE {' AND '.join(base_where)}" if base_where else ""
-        sql = f"""
-            WITH fts_top AS (
-                SELECT chunk_id, rank AS bm25_score
-                FROM chunks_fts
-                WHERE chunks_fts MATCH ?
-                ORDER BY rank
-                LIMIT ?
-            )
-            SELECT m.*, f.bm25_score
-            FROM fts_top f
-            JOIN chunks_meta m ON m.chunk_id = f.chunk_id
-            {where_sql}
-            ORDER BY f.bm25_score ASC
-            LIMIT ?
-        """
+        with closing(self._connect()) as conn:
+            if not base_where:
+                sql_unfiltered = """
+                    WITH fts_top AS (
+                        SELECT chunk_id, rank AS bm25_score
+                        FROM chunks_fts
+                        WHERE chunks_fts MATCH ?
+                        ORDER BY rank
+                        LIMIT ?
+                    )
+                    SELECT m.*, f.bm25_score
+                    FROM fts_top f
+                    JOIN chunks_meta m ON m.chunk_id = f.chunk_id
+                    ORDER BY f.bm25_score ASC
+                    LIMIT ?
+                """
+                rows = conn.execute(sql_unfiltered, [fts_query, max(60, top_k * 2), top_k]).fetchall()
+                return [dict(r) for r in rows]
 
-        first_limit = max(240, top_k * 10)
-        with self._connect() as conn:
-            rows = conn.execute(sql, [fts_query, first_limit, *base_params, top_k]).fetchall()
-            # 窄过滤（如极小源或按发言人筛选）首轮未凑够时自动放宽一次，绝不漏查
-            if len(rows) < top_k and base_where and first_limit < 1200:
-                rows = conn.execute(sql, [fts_query, 1200, *base_params, top_k]).fetchall()
+            # 带数据源/时间/说话人过滤时直接联合过滤并按 BM25 排序，避免小数据源被全局前 N 截断漏召回
+            where_clause = " AND ".join(["chunks_fts MATCH ?", *base_where])
+            sql_filtered = f"""
+                SELECT m.*, chunks_fts.rank AS bm25_score
+                FROM chunks_fts
+                JOIN chunks_meta m ON m.chunk_id = chunks_fts.chunk_id
+                WHERE {where_clause}
+                ORDER BY chunks_fts.rank ASC
+                LIMIT ?
+            """
+            rows = conn.execute(sql_filtered, [fts_query, *base_params, top_k]).fetchall()
             return [dict(r) for r in rows]

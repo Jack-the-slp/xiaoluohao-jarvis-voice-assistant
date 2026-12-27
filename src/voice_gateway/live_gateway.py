@@ -30,6 +30,7 @@ if str(ROOT) not in sys.path:
 
 from src.common.config import load_settings
 from src.common.memory_store import append_memory_fact, build_memory_prompt_block
+from src.common.privacy import redact_payload, redact_pii
 from src.common.usage_tracker import usage_tracker
 from src.voice_gateway.recording_tap import recording_audio_tap
 from src.data_pipeline.universal_importer import (
@@ -519,6 +520,7 @@ class ActiveDelegation:
     call_id: str
     query: str
     task: asyncio.Task[Any]
+    tool_name: str = ""
     started_at: float = field(default_factory=time.perf_counter)
 
 
@@ -568,6 +570,7 @@ class VoiceLiveGateway:
         self._server_turn_active = False
         self._drop_audio_until_turn_end = False
         self._drop_audio_since = 0.0
+        self._manual_mute_until_turn_end = False
         self._barge_in_guard_until = 0.0
         self._recent_pcm_ring: deque[bytes] = deque(maxlen=190)  # ~6s 滚动录音缓冲，兜底「立即回复」
         self.silence_wait_sec = 0.8
@@ -618,9 +621,13 @@ class VoiceLiveGateway:
             # 云端自动 VAD 模式下的物理打断：
             # 1) 立即清空本地扬声器缓冲；
             # 2) 若云端仍在流式下发旧回复，开启丢弃保护直到该轮 interrupted / turn_complete；
+            #    若为界面按钮/键盘打断，在用户重新开口或本轮 turn_complete 前持续静音，防止 2s 后残余旧语音复播；
             # 3) 给予 250ms 防余音保护，不手动发送 ActivityStart/ActivityEnd 以免与云端自动 VAD 冲突。
             self._drop_audio_until_turn_end = self._server_turn_active
             self._drop_audio_since = time.perf_counter() if self._drop_audio_until_turn_end else 0.0
+            self._manual_mute_until_turn_end = bool(
+                self._server_turn_active and reason in ("ui_button", "keyboard")
+            )
             self._waiting_reply = False
             self._was_playing = False
             self._user_speaking = False
@@ -739,7 +746,7 @@ class VoiceLiveGateway:
                         "request_id": result.get("request_id", ""),
                     }
             elif tool_name == "search_web":
-                q = str(args.get("query", "")).strip()
+                q = redact_pii(str(args.get("query", "")).strip(), enabled=self.orchestrator.router.redact_enabled)
                 open_browser = bool(args.get("open_in_browser", False))
                 res = await asyncio.to_thread(self.orchestrator.actions.search_web, q, open_browser)
                 self._emit({"type": "action_result", "tool": tool_name, "result": res})
@@ -832,7 +839,8 @@ class VoiceLiveGateway:
                 if cinema_mode is not None:
                     res["cinema_mode"] = cinema_mode
 
-                self._emit({"type": "persona_updated", "result": res})
+                if new_name or new_avatar:
+                    self._emit({"type": "persona_updated", "result": res})
                 self._emit({
                     "type": "ui_control",
                     "name": new_name,
@@ -939,7 +947,7 @@ class VoiceLiveGateway:
                     types.FunctionResponse(
                         id=call_id,
                         name=tool_name,
-                        response=response_payload,
+                        response=redact_payload(response_payload, enabled=self.orchestrator.router.redact_enabled),
                     )
                 ]
             )
@@ -953,7 +961,7 @@ class VoiceLiveGateway:
                         types.FunctionResponse(
                             id=call_id,
                             name=tool_name,
-                            response={"error": f"执行失败：{exc}"},
+                            response={"error": "工具执行失败，请在本机查看错误提示。"},
                         )
                     ]
                 )
@@ -1145,8 +1153,8 @@ class VoiceLiveGateway:
             else "\n当前初始模式：【详细模式】（每次回答都展开完整、深入、带步骤细节的解答）。"
         )
 
-        assistant_name = os.getenv("JARVIS_ASSISTANT_NAME", "Echo").strip() or "Echo"
-        assistant_avatar = os.getenv("JARVIS_ASSISTANT_AVATAR", "male").strip().lower() or "male"
+        assistant_name = os.getenv("JARVIS_ASSISTANT_NAME", "小螺号-贾维斯").strip() or "小螺号-贾维斯"
+        assistant_avatar = os.getenv("JARVIS_ASSISTANT_AVATAR", "ironman").strip().lower() or "ironman"
         av_desc = {"male": "男生形象", "female": "女生形象", "ironman": "钢铁侠面罩"}.get(assistant_avatar, assistant_avatar)
         # 按形象绑定真实男女音色（若用户在设置中指定了具体 Gemini 音色则优先使用）
         custom_gv = os.getenv("JARVIS_GEMINI_VOICE", "auto").strip()
@@ -1163,7 +1171,10 @@ class VoiceLiveGateway:
             "若用户让你改名或切换男生/女生形象，请立即调用 update_assistant_persona 工具；"
             "若用户让你制作或生成一个 HTML 页面/网页，请立刻简短应声并调用 generate_html_page 工具在后台生成并打开预览，绝不要用嘴念 HTML 代码。"
         )
-        memory_block = build_memory_prompt_block(include_recent_dialogue=True)
+        memory_block = build_memory_prompt_block(
+            include_recent_dialogue=True,
+            redact_enabled=bool(getattr(self.orchestrator.router, "redact_enabled", True)),
+        )
 
         return types.LiveConnectConfig(
             response_modalities=["AUDIO"],
@@ -1201,7 +1212,11 @@ class VoiceLiveGateway:
                 pcm_chunk = await asyncio.wait_for(mic_queue.get(), timeout=0.15)
             except asyncio.TimeoutError:
                 now_t = time.perf_counter()
-                if self._drop_audio_until_turn_end and (now_t - self._drop_audio_since) >= 2.0:
+                if (
+                    self._drop_audio_until_turn_end
+                    and not self._manual_mute_until_turn_end
+                    and (now_t - self._drop_audio_since) >= 2.0
+                ):
                     self._drop_audio_until_turn_end = False
                     self._drop_audio_since = 0.0
                 if self._waiting_reply and not self._delegations and (now_t - self._waiting_reply_since) >= 8.0:
@@ -1216,7 +1231,11 @@ class VoiceLiveGateway:
                 continue
 
             now = time.perf_counter()
-            if self._drop_audio_until_turn_end and (now - self._drop_audio_since) >= 2.0:
+            if (
+                self._drop_audio_until_turn_end
+                and not self._manual_mute_until_turn_end
+                and (now - self._drop_audio_since) >= 2.0
+            ):
                 self._drop_audio_until_turn_end = False
                 self._drop_audio_since = 0.0
             if self._waiting_reply and not self._delegations and (now - self._waiting_reply_since) >= 8.0:
@@ -1332,6 +1351,7 @@ class VoiceLiveGateway:
                         self._server_turn_active = False
                         self._drop_audio_until_turn_end = False
                         self._drop_audio_since = 0.0
+                        self._manual_mute_until_turn_end = False
                         assistant_buf.clear()
                         self._emit({"type": "voice_state", "state": "listening"})
                         continue
@@ -1341,6 +1361,7 @@ class VoiceLiveGateway:
                         if self._drop_audio_until_turn_end and (time.perf_counter() - self._drop_audio_since) >= 0.35:
                             self._drop_audio_until_turn_end = False
                             self._drop_audio_since = 0.0
+                            self._manual_mute_until_turn_end = False
                         user_buf.append(in_tr.text)
                         self._emit({"type": "transcript", "role": "user", "text": in_tr.text})
 
@@ -1352,7 +1373,11 @@ class VoiceLiveGateway:
                     model_turn = getattr(sc, "model_turn", None)
                     if model_turn and getattr(model_turn, "parts", None):
                         self._server_turn_active = True
-                        if self._drop_audio_until_turn_end and (time.perf_counter() - self._drop_audio_since) >= 2.0:
+                        if (
+                            self._drop_audio_until_turn_end
+                            and not self._manual_mute_until_turn_end
+                            and (time.perf_counter() - self._drop_audio_since) >= 2.0
+                        ):
                             self._drop_audio_until_turn_end = False
                             self._drop_audio_since = 0.0
                         if not self._drop_audio_until_turn_end:
@@ -1372,6 +1397,7 @@ class VoiceLiveGateway:
                         a_txt = "" if self._drop_audio_until_turn_end else "".join(assistant_buf).strip()
                         self._drop_audio_until_turn_end = False
                         self._drop_audio_since = 0.0
+                        self._manual_mute_until_turn_end = False
                         user_buf.clear()
                         assistant_buf.clear()
                         if u_txt or a_txt:
@@ -1389,8 +1415,12 @@ class VoiceLiveGateway:
                     for fc in tool_call.function_calls:
                         args = dict(fc.args or {})
                         if fc.name == "delegate_to_jarvis":
-                            # 仅取消上一次尚未完成的旧查库任务，绝不清空扬声器（避免把自己刚说出口的应声掐断）
-                            stale_ids = [cid for cid in list(self._delegations.keys()) if cid != fc.id]
+                            # 仅取消上一次尚未完成的旧查库任务，绝不误杀并发的 HTML 生成/笔记/导入等其他工具任务
+                            stale_ids = [
+                                cid
+                                for cid, d in list(self._delegations.items())
+                                if cid != fc.id and d.tool_name == "delegate_to_jarvis"
+                            ]
                             for scid in stale_ids:
                                 old = self._delegations.pop(scid, None)
                                 if old and not old.task.done():
@@ -1402,6 +1432,7 @@ class VoiceLiveGateway:
                             call_id=fc.id,
                             query=str(args.get("query", fc.name)),
                             task=task,
+                            tool_name=fc.name,
                         )
 
             if not got_any:
@@ -1409,60 +1440,112 @@ class VoiceLiveGateway:
                 break
 
     async def run_live_session(self) -> None:
+        if self.orchestrator.offline_mode:
+            raise RuntimeError("离线模式下已停用云端实时语音。")
         import sounddevice as sd
         from google import genai
+        from src.common.config import is_valid_api_key
 
         self.orchestrator._refresh_env()
         api_key = os.getenv("GEMINI_API_KEY", "").strip()
-        if not api_key:
-            raise RuntimeError("尚未配置 GEMINI_API_KEY，请先点击右上角「设置」填入并保存。")
+        if not is_valid_api_key(api_key):
+            raise RuntimeError("尚未配置有效的 GEMINI_API_KEY，请先点击右上角「设置」填入并保存。")
 
         self._stop_event.clear()
-        self._is_running = True
-        self._emit({"type": "voice_state", "state": "connecting", "model": self.model_id})
-
-        client = genai.Client(api_key=api_key, http_options={"api_version": "v1beta"})
-        config = self._build_live_config()
-
-        loop = asyncio.get_running_loop()
-        mic_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=64)
-
-        def mic_callback(indata: bytes, _frames: int, _time_info: Any, status: Any) -> None:
-            if status:
-                print(f"[Mic Warning] {status}", file=sys.stderr)
-            pcm = bytes(indata)
-            if recording_audio_tap.is_active:
-                recording_audio_tap.feed_mic_pcm16(pcm, sample_rate=INPUT_SAMPLE_RATE)
-
-            def _put() -> None:
-                if mic_queue.full():
-                    try:
-                        mic_queue.get_nowait()
-                    except asyncio.QueueEmpty:
-                        pass
-                mic_queue.put_nowait(pcm)
-
-            loop.call_soon_threadsafe(_put)
-
-        self.speaker.start()
-        mic_stream = sd.RawInputStream(
-            samplerate=INPUT_SAMPLE_RATE,
-            channels=CHANNELS,
-            dtype="int16",
-            blocksize=INPUT_CHUNK_FRAMES,
-            latency="high",
-            device=self.input_device,
-            callback=mic_callback,
-        )
+        mic_stream: Any = None
+        mic_sr = INPUT_SAMPLE_RATE
 
         try:
+            self._is_running = True
+            self._emit({"type": "voice_state", "state": "connecting", "model": self.model_id})
+
+            client = genai.Client(api_key=api_key, http_options={"api_version": "v1beta"})
+            config = self._build_live_config()
+
+            loop = asyncio.get_running_loop()
+            mic_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=64)
+
+            def _make_mic_cb(capture_sr: int):
+                def _cb(indata: bytes, _frames: int, _time_info: Any, status: Any) -> None:
+                    if status:
+                        print(f"[Mic Warning] {status}", file=sys.stderr)
+                    raw_pcm = bytes(indata)
+                    if capture_sr != INPUT_SAMPLE_RATE:
+                        arr = np.frombuffer(raw_pcm, dtype=np.int16).astype(np.float32)
+                        if arr.size == 0:
+                            return
+                        out_len = max(1, int(round(arr.size * INPUT_SAMPLE_RATE / float(capture_sr))))
+                        x_old = np.linspace(0.0, 1.0, arr.size, endpoint=False)
+                        x_new = np.linspace(0.0, 1.0, out_len, endpoint=False)
+                        pcm = np.clip(np.interp(x_new, x_old, arr), -32768.0, 32767.0).astype(np.int16).tobytes()
+                    else:
+                        pcm = raw_pcm
+
+                    if recording_audio_tap.is_active:
+                        recording_audio_tap.feed_mic_pcm16(pcm, sample_rate=INPUT_SAMPLE_RATE)
+
+                    def _put() -> None:
+                        if mic_queue.full():
+                            try:
+                                mic_queue.get_nowait()
+                            except asyncio.QueueEmpty:
+                                pass
+                        mic_queue.put_nowait(pcm)
+
+                    loop.call_soon_threadsafe(_put)
+                return _cb
+
+            self.speaker.start()
+
+            # 优先打开 16kHz 单声道输入；对独占/蓝牙等不支持 16kHz 的声卡自动降级至设备默认采样率并实时重采样
+            candidate_rates = [INPUT_SAMPLE_RATE]
+            try:
+                dev_info = (
+                    sd.query_devices(self.input_device, "input")
+                    if self.input_device is not None
+                    else sd.query_devices(kind="input")
+                )
+                def_sr = int(round(float(dev_info.get("default_samplerate") or 0)))
+                if def_sr > 0 and def_sr not in candidate_rates:
+                    candidate_rates.append(def_sr)
+            except Exception:
+                pass
+            for fb_sr in (48000, 44100):
+                if fb_sr not in candidate_rates:
+                    candidate_rates.append(fb_sr)
+
+            last_mic_err: Exception | None = None
+            for cand_sr in candidate_rates:
+                blk = INPUT_CHUNK_FRAMES if cand_sr == INPUT_SAMPLE_RATE else max(512, int(round(cand_sr * 0.064)))
+                try:
+                    mic_stream = sd.RawInputStream(
+                        samplerate=cand_sr,
+                        channels=CHANNELS,
+                        dtype="int16",
+                        blocksize=blk,
+                        latency="high",
+                        device=self.input_device,
+                        callback=_make_mic_cb(cand_sr),
+                    )
+                    mic_sr = cand_sr
+                    break
+                except Exception as exc:
+                    last_mic_err = exc
+                    mic_stream = None
+            if mic_stream is None:
+                raise RuntimeError(f"无法打开麦克风设备，请检查麦克风连接或系统隐私权限：{last_mic_err}")
+
+            del mic_sr
             max_attempts = 2  # 最多自动重连 1 次
             non_retry_tokens = ("API_KEY", "401", "403", "INVALID_ARGUMENT", "PERMISSION_DENIED")
             for attempt in range(max_attempts):
+                sender: asyncio.Task[Any] | None = None
+                receiver: asyncio.Task[Any] | None = None
+                stopper: asyncio.Task[Any] | None = None
                 try:
                     async with client.aio.live.connect(model=self.model_id, config=config) as session:
                         self._session = session
-                        if attempt == 0:
+                        if not self._mic_active:
                             recording_audio_tap.pause_standalone_mic()
                             mic_stream.start()
                             self._mic_active = True
@@ -1478,12 +1561,20 @@ class VoiceLiveGateway:
                         )
                         for p in pending:
                             p.cancel()
+                        if pending:
+                            await asyncio.gather(*pending, return_exceptions=True)
                         for d in done:
                             if d is not stopper and not d.cancelled() and d.exception():
                                 raise d.exception()
-                        # 正常停止或服务端主动正常结束
                         break
                 except Exception as exc:
+                    for t in (sender, receiver, stopper):
+                        if t is not None and not t.done():
+                            t.cancel()
+                    await asyncio.gather(
+                        *[t for t in (sender, receiver, stopper) if t is not None],
+                        return_exceptions=True,
+                    )
                     err_upper = str(exc).upper()
                     can_retry = (
                         not self._stop_event.is_set()
@@ -1492,6 +1583,12 @@ class VoiceLiveGateway:
                     )
                     if can_retry:
                         self._session = None
+                        self.speaker.flush()
+                        await self.handle_barge_in(reason="reconnect_cleanup")
+                        self._server_turn_active = False
+                        self._drop_audio_until_turn_end = False
+                        self._drop_audio_since = 0.0
+                        self._manual_mute_until_turn_end = False
                         self._activity_open = False
                         self._user_speaking = False
                         self._waiting_reply = False
@@ -1507,11 +1604,15 @@ class VoiceLiveGateway:
             self._session = None
             self._is_running = False
             self._stop_event.set()
-            try:
-                mic_stream.stop()
-                mic_stream.close()
-            except Exception:
-                pass
+            if mic_stream is not None:
+                try:
+                    mic_stream.stop()
+                except Exception:
+                    pass
+                try:
+                    mic_stream.close()
+                except Exception:
+                    pass
             self._mic_active = False
             recording_audio_tap.resume_standalone_mic()
             await self.handle_barge_in(reason="shutdown")

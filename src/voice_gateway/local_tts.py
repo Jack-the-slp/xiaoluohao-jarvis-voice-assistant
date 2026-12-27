@@ -1,9 +1,9 @@
-"""Echo 统一本地离线 TTS 引擎（支持 Kokoro v1.1-zh 82M / CosyVoice2-0.5B / Windows 离线语音）。
+"""小螺号-贾维斯 统一本地离线 TTS 引擎（支持 Kokoro v1.1-zh 82M / CosyVoice2-0.5B / Windows 离线语音）。
 
 特点：
-1. 懒加载（首次使用才加载对应模型，不拖慢 Echo 启动，按需释放显存）。
-2. 自动根据助手形象（男生 / 女生）匹配对应的中文男声 / 女声。
-3. 内置线程安全播放器，支持毫秒级物理打断（stop_speaking）。
+1. 懒加载（首次使用才加载对应模型，不拖慢启动，按需释放显存）。
+2. 自动根据助手形象（男生 / 女生 / 钢铁侠）匹配对应的中文男声 / 女声。
+3. 内置线程安全播放器，支持毫秒级物理打断（stop_speaking），Windows TTS 通过环境变量传参彻底杜绝引号注入与合成锁死锁。
 """
 
 from __future__ import annotations
@@ -11,6 +11,7 @@ from __future__ import annotations
 import gc
 import io
 import json
+import math
 import os
 import re
 import subprocess
@@ -33,11 +34,27 @@ COSYVOICE_REPO = MODELS_ROOT / "CosyVoice"
 COSYVOICE2_MODEL_DIR = COSYVOICE_REPO / "pretrained_models" / "CosyVoice2-0.5B"
 PROMPT_CACHE_DIR = PROJECT_ROOT / "data" / "tts_prompts"
 
-# Kokoro v1.1-zh 实测中文音色 ID（见 model.onnx speaker_names）
 KOKORO_VOICES: dict[str, list[tuple[int, str]]] = {
     "female": [(2, "zf_001 知性女声"), (3, "zf_002 温柔女声"), (4, "zf_003 清亮女声")],
     "male": [(57, "zm_009 沉稳男声"), (58, "zm_010 温润男声"), (59, "zm_011 干练男声")],
 }
+
+_WIN_TTS_PS_SCRIPT = (
+    "Add-Type -AssemblyName System.Speech; "
+    "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+    "$t = $env:JARVIS_WIN_TTS_TEXT; "
+    "if ($t) { $s.Speak($t) }"
+)
+
+
+def _clamp_speed(speed: Any, default: float = 1.05) -> float:
+    try:
+        val = float(speed)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(val):
+        return default
+    return max(0.5, min(2.0, val))
 
 
 def _clean_text_for_tts(text: str) -> str:
@@ -97,6 +114,7 @@ class LocalTTSManager:
         self._before_gpu_load_hook: Callable[[], None] | None = None
         self._stop_event = threading.Event()
         self._play_thread: threading.Thread | None = None
+        self._win_tts_proc: subprocess.Popen[Any] | None = None
         self._is_speaking = False
         self._play_epoch = 0
 
@@ -184,40 +202,46 @@ class LocalTTSManager:
         if len(pt) < 2:
             return {"ok": False, "error": "请填写这段参考录音里说的对应文字（至少 2 个字），克隆还原度才会高"}
 
-        PROMPT_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        suffix = Path(filename or "voice.wav").suffix.lower() or ".wav"
-        dst_wav = PROMPT_CACHE_DIR / f"custom_{g}_16k.wav"
-        meta_p = PROMPT_CACHE_DIR / f"custom_{g}.json"
+        with self._synth_lock:
+            PROMPT_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+            suffix = Path(filename or "voice.wav").suffix.lower() or ".wav"
+            dst_wav = PROMPT_CACHE_DIR / f"custom_{g}_16k.wav"
+            tmp_dst_wav = PROMPT_CACHE_DIR / f"custom_{g}_16k.tmp.wav"
+            meta_p = PROMPT_CACHE_DIR / f"custom_{g}.json"
 
-        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tf:
-            tf.write(audio_bytes)
-            tmp_path = Path(tf.name)
-        try:
-            import librosa
-            import soundfile as sf
-
-            y, _sr = librosa.load(str(tmp_path), sr=16000, mono=True)
-            if y is None or len(y) < 8000:
-                return {"ok": False, "error": "参考音频过短（不足 0.5 秒），建议上传 5–10 秒清晰人声"}
-            # 最长截取 15 秒，避免推理显存暴涨
-            max_samples = 16000 * 15
-            if len(y) > max_samples:
-                y = y[:max_samples]
-            sf.write(str(dst_wav), y.astype(np.float32), 16000, subtype="PCM_16")
-        except Exception as exc:
-            return {"ok": False, "error": f"音频解码失败（建议使用 .wav / .mp3 / .flac）：{exc}"}
-        finally:
+            with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tf:
+                tf.write(audio_bytes)
+                tmp_path = Path(tf.name)
             try:
-                tmp_path.unlink(missing_ok=True)
-            except Exception:
-                pass
+                import librosa
+                import soundfile as sf
 
-        meta = {
-            "filename": Path(filename or "custom.wav").name,
-            "prompt_text": pt,
-            "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-        }
-        meta_p.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+                y, _sr = librosa.load(str(tmp_path), sr=16000, mono=True)
+                if y is None or len(y) < 8000:
+                    return {"ok": False, "error": "参考音频过短（不足 0.5 秒），建议上传 5–10 秒清晰人声"}
+                max_samples = 16000 * 15
+                if len(y) > max_samples:
+                    y = y[:max_samples]
+                sf.write(str(tmp_dst_wav), y.astype(np.float32), 16000, subtype="PCM_16")
+                tmp_dst_wav.replace(dst_wav)
+            except Exception as exc:
+                tmp_dst_wav.unlink(missing_ok=True)
+                return {"ok": False, "error": f"音频解码失败（建议使用 .wav / .mp3 / .flac）：{exc}"}
+            finally:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except Exception:
+                    pass
+
+            meta = {
+                "filename": Path(filename or "custom.wav").name,
+                "prompt_text": pt,
+                "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            }
+            tmp_meta = meta_p.with_suffix(".json.tmp")
+            tmp_meta.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp_meta.replace(meta_p)
+
         return {
             "ok": True,
             "gender": g,
@@ -229,11 +253,12 @@ class LocalTTSManager:
 
     def reset_cosyvoice_prompt(self, gender: str) -> dict[str, Any]:
         g = "female" if str(gender).strip().lower() == "female" else "male"
-        for p in (PROMPT_CACHE_DIR / f"custom_{g}_16k.wav", PROMPT_CACHE_DIR / f"custom_{g}.json"):
-            try:
-                p.unlink(missing_ok=True)
-            except Exception:
-                pass
+        with self._synth_lock:
+            for p in (PROMPT_CACHE_DIR / f"custom_{g}_16k.wav", PROMPT_CACHE_DIR / f"custom_{g}.json"):
+                try:
+                    p.unlink(missing_ok=True)
+                except Exception:
+                    pass
         return {
             "ok": True,
             "gender": g,
@@ -286,11 +311,9 @@ class LocalTTSManager:
         if prompt_wav.exists() and prompt_wav.stat().st_size > 2000:
             return prompt_wav, prompt_text
 
-        # 若 Kokoro 已就绪，用 Kokoro 的男/女中文声合成一段干净参考音频；否则回退仓库内置 prompt
         if (KOKORO_DIR / "model.onnx").exists():
             samples, sr = self._synth_kokoro_raw(prompt_text, gender=g, speed=1.0)
             import soundfile as sf
-            # 简单重采样到 16kHz 供 CosyVoice2 prompt 使用
             if sr != 16000:
                 target_len = int(len(samples) * 16000 / sr)
                 x_old = np.linspace(0, 1, len(samples), endpoint=False)
@@ -344,7 +367,7 @@ class LocalTTSManager:
         tts = self._load_kokoro()
         if sid is None:
             sid = 2 if gender == "female" else 57
-        audio = tts.generate(text, sid=int(sid), speed=float(speed))
+        audio = tts.generate(text, sid=int(sid), speed=_clamp_speed(speed))
         return np.asarray(audio.samples, dtype=np.float32), int(audio.sample_rate)
 
     def _synth_cosyvoice2_raw(self, text: str, gender: str = "male", speed: float = 1.0) -> tuple[np.ndarray, int]:
@@ -356,7 +379,7 @@ class LocalTTSManager:
             prompt_text,
             str(prompt_path),
             stream=False,
-            speed=float(speed),
+            speed=_clamp_speed(speed, default=1.0),
             text_frontend=False,
         ):
             wav = out["tts_speech"].squeeze(0).detach().cpu().numpy().astype(np.float32)
@@ -376,18 +399,33 @@ class LocalTTSManager:
         if not clean:
             raise ValueError("待合成文本为空")
         eng = (engine or "kokoro").strip().lower()
+        safe_speed = _clamp_speed(speed)
         t0 = time.perf_counter()
-        if eng == "cosyvoice2":
-            samples, sr = self._synth_cosyvoice2_raw(clean, gender=gender, speed=speed)
-        elif eng == "kokoro":
-            samples, sr = self._synth_kokoro_raw(clean, gender=gender, speed=speed)
-        else:
-            raise ValueError(f"不支持合成 WAV 的引擎：{eng}")
+        with self._synth_lock:
+            if eng == "cosyvoice2":
+                samples, sr = self._synth_cosyvoice2_raw(clean, gender=gender, speed=safe_speed)
+            elif eng == "kokoro":
+                samples, sr = self._synth_kokoro_raw(clean, gender=gender, speed=safe_speed)
+            else:
+                raise ValueError(f"不支持合成 WAV 的引擎：{eng}")
         wav_bytes = _float_to_wav_bytes(samples, sr)
         return wav_bytes, sr, round(time.perf_counter() - t0, 2)
 
+    def _kill_win_tts_proc(self) -> None:
+        with self._lock:
+            proc = self._win_tts_proc
+            self._win_tts_proc = None
+        if proc is not None:
+            try:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=1.5)
+            except Exception:
+                pass
+
     def stop_speaking(self) -> None:
         self._stop_event.set()
+        self._kill_win_tts_proc()
         try:
             import sounddevice as sd
             sd.stop()
@@ -404,7 +442,7 @@ class LocalTTSManager:
         output_device: int | None = None,
         kokoro_sid: int | None = None,
     ) -> dict[str, Any]:
-        """后台异步朗读文本（按句分段合成播放，支持随时 stop_speaking 秒停）。"""
+        """后台异步朗读文本（按句分段合成播放，支持随时 stop_speaking 毫秒级打断）。"""
         clean = _clean_text_for_tts(text)
         if not clean:
             return {"ok": False, "error": "没有可朗读的文本"}
@@ -412,33 +450,63 @@ class LocalTTSManager:
         self._stop_event.clear()
 
         eng = (engine or "kokoro").strip().lower()
+        safe_speed = _clamp_speed(speed)
         sentences = _split_sentences(clean, max_len=110)
-        self._play_epoch += 1
-        my_epoch = self._play_epoch
+        with self._lock:
+            self._play_epoch += 1
+            my_epoch = self._play_epoch
 
         def _worker() -> None:
+            if my_epoch != self._play_epoch or self._stop_event.is_set():
+                return
+
+            # Windows 系统 TTS：独立进程 + 环境变量传参（零命令注入风险，且不占 _synth_lock、可秒级 kill）
+            if eng == "windows":
+                self._is_speaking = True
+                proc: subprocess.Popen[Any] | None = None
+                try:
+                    env = os.environ.copy()
+                    env["JARVIS_WIN_TTS_TEXT"] = clean[:800]
+                    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                    proc = subprocess.Popen(
+                        ["powershell", "-NoProfile", "-NonInteractive", "-Command", _WIN_TTS_PS_SCRIPT],
+                        env=env,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        creationflags=creationflags,
+                    )
+                    with self._lock:
+                        if my_epoch != self._play_epoch or self._stop_event.is_set():
+                            proc.kill()
+                            return
+                        self._win_tts_proc = proc
+                    while proc.poll() is None:
+                        if self._stop_event.is_set() or my_epoch != self._play_epoch:
+                            proc.kill()
+                            break
+                        time.sleep(0.05)
+                except Exception as exc:
+                    print(f"[LocalTTS Windows Error] {exc}", file=sys.stderr)
+                finally:
+                    with self._lock:
+                        if self._win_tts_proc is proc:
+                            self._win_tts_proc = None
+                    if my_epoch == self._play_epoch:
+                        self._is_speaking = False
+                return
+
             with self._synth_lock:
                 if my_epoch != self._play_epoch or self._stop_event.is_set():
                     return
                 self._is_speaking = True
                 try:
-                    if eng == "windows":
-                        safe_txt = clean.replace("'", " ").replace('"', " ")
-                        ps = (
-                            "Add-Type -AssemblyName System.Speech; "
-                            "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
-                            f"$s.Speak('{safe_txt[:800]}')"
-                        )
-                        subprocess.run(["powershell", "-NoProfile", "-Command", ps], check=False)
-                        return
-
                     import sounddevice as sd
 
                     for sent in sentences:
                         if self._stop_event.is_set() or my_epoch != self._play_epoch:
                             break
                         if eng == "cosyvoice2":
-                            # 流式边生成边播：首包几秒内即出声，且随时响应打断
                             cv = self._load_cosyvoice2()
                             prompt_path, prompt_text = self._ensure_cosyvoice_prompt_wav(gender)
                             sr = int(cv.sample_rate)
@@ -448,7 +516,7 @@ class LocalTTSManager:
                                     prompt_text,
                                     str(prompt_path),
                                     stream=True,
-                                    speed=float(speed),
+                                    speed=safe_speed,
                                     text_frontend=False,
                                 ):
                                     if self._stop_event.is_set() or my_epoch != self._play_epoch:
@@ -458,7 +526,7 @@ class LocalTTSManager:
                                         recording_audio_tap.feed_float32(wav, sample_rate=sr)
                                     stream.write(wav.reshape(-1, 1))
                         else:
-                            samples, sr = self._synth_kokoro_raw(sent, gender=gender, speed=speed, sid=kokoro_sid)
+                            samples, sr = self._synth_kokoro_raw(sent, gender=gender, speed=safe_speed, sid=kokoro_sid)
                             if self._stop_event.is_set() or my_epoch != self._play_epoch:
                                 break
                             chunk_len = max(1, int(sr * 0.1))
@@ -474,7 +542,8 @@ class LocalTTSManager:
                 except Exception as exc:
                     print(f"[LocalTTS Error] {exc}", file=sys.stderr)
                 finally:
-                    self._is_speaking = False
+                    if my_epoch == self._play_epoch:
+                        self._is_speaking = False
 
         t = threading.Thread(target=_worker, daemon=True)
         self._play_thread = t

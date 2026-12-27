@@ -49,7 +49,6 @@ class ApiUsageTracker:
 
     def __init__(self, file_path: Path | None = None) -> None:
         self.file_path = file_path or (PROJECT_ROOT / "data" / "api_usage.json")
-        self.file_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
 
     def _load(self) -> dict[str, Any]:
@@ -88,7 +87,10 @@ class ApiUsageTracker:
         if len(days) > 30:
             keep = sorted(days.keys())[-30:]
             data["days"] = {k: days[k] for k in keep}
-        self.file_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        self.file_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.file_path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(self.file_path)
 
     def record_text_call(
         self,

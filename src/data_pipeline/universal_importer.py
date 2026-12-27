@@ -43,8 +43,22 @@ from src.data_pipeline.wechat_importer import (
 )
 
 TZ_SHANGHAI = timezone(timedelta(hours=8))
-UNIVERSAL_INBOX_DIR = PROJECT_ROOT.parent / "资料待导入"
+
+
+def _resolve_universal_inbox() -> Path:
+    env_dir = (os.getenv("JARVIS_INBOX_DIR") or "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser().resolve()
+    parent = PROJECT_ROOT.parent.resolve()
+    if parent != parent.parent and (parent / "资料待导入").exists():
+        return parent / "资料待导入"
+    return PROJECT_ROOT / "data" / "inbox"
+
+
+UNIVERSAL_INBOX_DIR = _resolve_universal_inbox()
 MANIFEST_PATH = PROJECT_ROOT / "data" / "universal_import_manifest.json"
+MAX_ZIP_TOTAL_UNCOMPRESSED = 200 * 1024 * 1024
+MAX_ZIP_MEMBER_UNCOMPRESSED = 80 * 1024 * 1024
 SUPPORTED_EXTS = {".txt", ".md", ".csv", ".json", ".jsonl", ".html", ".htm", ".docx", ".pdf", ".zip"}
 
 # 分类待导入子目录 → 目标数据源 ID
@@ -307,23 +321,31 @@ def parse_any_bytes(
 
     if ext == ".zip":
         records: list[dict[str, str]] = []
+        total_uncompressed = 0
         with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
-            for member in zf.namelist():
-                if member.endswith("/") or "__MACOSX" in member:
+            for info in zf.infolist():
+                member = info.filename
+                if info.is_dir() or member.endswith("/") or "__MACOSX" in member:
                     continue
                 m_ext = Path(member).suffix.lower()
-                if m_ext in (".json", ".jsonl", ".txt", ".md", ".html", ".htm", ".csv"):
-                    try:
-                        records.extend(
-                            parse_any_bytes(
-                                Path(member).name,
-                                zf.read(member),
-                                source_id=source_id,
-                                mtime_ts=mtime_ts,
-                            )
+                if m_ext not in (".json", ".jsonl", ".txt", ".md", ".html", ".htm", ".csv", ".pdf", ".docx"):
+                    continue
+                if info.file_size > MAX_ZIP_MEMBER_UNCOMPRESSED:
+                    continue
+                if total_uncompressed + info.file_size > MAX_ZIP_TOTAL_UNCOMPRESSED:
+                    break
+                total_uncompressed += info.file_size
+                try:
+                    records.extend(
+                        parse_any_bytes(
+                            Path(member).name,
+                            zf.read(info),
+                            source_id=source_id,
+                            mtime_ts=mtime_ts,
                         )
-                    except Exception:
-                        continue
+                    )
+                except Exception:
+                    continue
         return records
 
     if ext == ".json":
@@ -394,7 +416,9 @@ def _load_manifest() -> dict[str, Any]:
 
 def _save_manifest(manifest: dict[str, Any]) -> None:
     MANIFEST_PATH.parent.mkdir(parents=True, exist_ok=True)
-    MANIFEST_PATH.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp_path = MANIFEST_PATH.with_suffix(".json.tmp")
+    tmp_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp_path.replace(MANIFEST_PATH)
 
 
 def ensure_inbox_structure() -> Path:
@@ -499,7 +523,7 @@ def import_directory_to_source(
     errors: list[str] = []
 
     for fpath in sorted(folder.rglob("*")):
-        if not fpath.is_file():
+        if not fpath.resolve().is_relative_to(folder) or not fpath.is_file():
             continue
         if fpath.name in ("使用说明.txt", "README.txt", "README.md"):
             continue

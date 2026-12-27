@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import re
+import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 from src.common.chat_history import load_recent_qa_turns
 from src.common.config import PROJECT_ROOT
+from src.common.privacy import redact_pii
 
 TZ_SHANGHAI = timezone(timedelta(hours=8))
 MEMORY_DIR = PROJECT_ROOT / "data" / "memory"
@@ -16,6 +18,7 @@ USER_MEMORY_PATH = MEMORY_DIR / "user_memory.md"
 SHARED_MEMORY_PATH = MEMORY_DIR / "shared_memory.md"
 
 DYNAMIC_SECTION_HEADER = "## 4. 对话中新增的长期记忆"
+_MEMORY_LOCK = threading.Lock()
 
 DEFAULT_USER_MEMORY = """# 小螺号-贾维斯 长期个人记忆档案
 
@@ -38,6 +41,12 @@ _SENSITIVE_PATTERNS = (
     "sk-",
     "aiza",
     "aq.a",
+    "ghp_",
+    "github_pat_",
+    "xoxb-",
+    "xoxp-",
+    "bearer ",
+    "eyjhbgci",
     "密码",
     "口令",
     "验证码",
@@ -50,6 +59,15 @@ _SENSITIVE_PATTERNS = (
     "手机号",
 )
 
+_SENSITIVE_REGEXES = (
+    # 中国大陆 11 位手机号（兼容紧邻中文字符，不依赖 \b）
+    re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)"),
+    # 18 位身份证号
+    re.compile(r"(?<!\d)\d{6}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[0-9xX](?!\d)"),
+    # 16-19 位银行卡号
+    re.compile(r"(?<!\d)\d{16,19}(?!\d)"),
+)
+
 _MEMORY_TRIGGER_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("称呼", re.compile(r"(?:以后|平时|直接)?(?:叫我|称呼我|喊我)(?:做|为)?\s*([^\s，。！？；,.!?]{1,12})")),
     ("明确记住", re.compile(r"(?:记住|请记住|帮我记住|别忘了|不要忘了|帮我记一下)[：:，,\s]*(.{4,80})")),
@@ -58,22 +76,36 @@ _MEMORY_TRIGGER_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 ]
 
 
-def ensure_memory_file() -> Path:
+def _atomic_write_unlocked(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    tmp_path.write_text(content, encoding="utf-8")
+    tmp_path.replace(path)
+
+
+def _ensure_memory_file_unlocked() -> Path:
     MEMORY_DIR.mkdir(parents=True, exist_ok=True)
     if not USER_MEMORY_PATH.exists():
-        USER_MEMORY_PATH.write_text(DEFAULT_USER_MEMORY.strip() + "\n", encoding="utf-8")
+        _atomic_write_unlocked(USER_MEMORY_PATH, DEFAULT_USER_MEMORY.strip() + "\n")
     return USER_MEMORY_PATH
 
 
+def ensure_memory_file() -> Path:
+    with _MEMORY_LOCK:
+        return _ensure_memory_file_unlocked()
+
+
 def read_user_memory() -> str:
-    path = ensure_memory_file()
-    return path.read_text(encoding="utf-8")
+    with _MEMORY_LOCK:
+        path = _ensure_memory_file_unlocked()
+        return path.read_text(encoding="utf-8", errors="replace")
 
 
 def save_user_memory(content: str) -> dict[str, Any]:
-    path = ensure_memory_file()
     cleaned = (content or "").strip() + "\n"
-    path.write_text(cleaned, encoding="utf-8")
+    with _MEMORY_LOCK:
+        path = _ensure_memory_file_unlocked()
+        _atomic_write_unlocked(path, cleaned)
     return {
         "ok": True,
         "path": str(path),
@@ -91,12 +123,11 @@ def _normalize_fact(text: str) -> str:
 
 
 def _is_sensitive(text: str) -> bool:
-    low = (text or "").lower()
+    raw = text or ""
+    low = raw.lower()
     if any(k in low for k in _SENSITIVE_PATTERNS):
         return True
-    if re.search(r"\b1[3-9]\d{9}\b", low):
-        return True
-    return False
+    return any(rx.search(raw) for rx in _SENSITIVE_REGEXES)
 
 
 def _split_memory_sections(user_mem: str) -> tuple[str, list[str]]:
@@ -112,37 +143,40 @@ def _split_memory_sections(user_mem: str) -> tuple[str, list[str]]:
 
 
 def append_memory_fact(fact: str, category: str = "") -> dict[str, Any]:
-    text = (fact or "").strip()
+    text = (fact or "").replace("\r", " ").replace("\n", " ").strip()
     if not text:
         return {"ok": False, "error": "记忆内容不能为空"}
     if _is_sensitive(text):
         return {"ok": False, "skipped": True, "error": "已拦截疑似隐私/凭据内容，未写入长期记忆"}
 
-    path = ensure_memory_file()
-    current = path.read_text(encoding="utf-8").rstrip()
-    _, existing_entries = _split_memory_sections(current)
     norm_new = _normalize_fact(text)
     if not norm_new:
         return {"ok": False, "error": "记忆内容无效"}
 
-    for item in existing_entries:
-        norm_old = _normalize_fact(item)
-        if norm_old and (norm_new == norm_old or (len(norm_new) >= 6 and norm_new in norm_old)):
-            return {
-                "ok": True,
-                "skipped": True,
-                "path": str(path),
-                "entry": item,
-                "message": f"已有相似记忆：{text}",
-            }
+    with _MEMORY_LOCK:
+        path = _ensure_memory_file_unlocked()
+        current = path.read_text(encoding="utf-8", errors="replace").rstrip()
+        _, existing_entries = _split_memory_sections(current)
 
-    stamp = datetime.now(TZ_SHANGHAI).strftime("%Y-%m-%d %H:%M")
-    tag = f"[{category.strip()}] " if category and category.strip() else ""
-    entry = f"- ({stamp}) {tag}{text}"
-    if DYNAMIC_SECTION_HEADER not in current:
-        current += f"\n\n{DYNAMIC_SECTION_HEADER}"
-    updated = current + "\n" + entry + "\n"
-    path.write_text(updated, encoding="utf-8")
+        for item in existing_entries:
+            norm_old = _normalize_fact(item)
+            if norm_old and (norm_new == norm_old or (len(norm_new) >= 6 and norm_new in norm_old)):
+                return {
+                    "ok": True,
+                    "skipped": True,
+                    "path": str(path),
+                    "entry": item,
+                    "message": f"已有相似记忆：{text}",
+                }
+
+        stamp = datetime.now(TZ_SHANGHAI).strftime("%Y-%m-%d %H:%M")
+        tag = f"[{category.strip()}] " if category and category.strip() else ""
+        entry = f"- ({stamp}) {tag}{text}"
+        if DYNAMIC_SECTION_HEADER not in current:
+            current += f"\n\n{DYNAMIC_SECTION_HEADER}"
+        updated = current + "\n" + entry + "\n"
+        _atomic_write_unlocked(path, updated)
+
     return {
         "ok": True,
         "skipped": False,
@@ -192,7 +226,6 @@ def _score_entry_relevance(entry: str, query: str) -> int:
     if not q:
         return 0
     e = entry.lower()
-    # 中文双字切片 + 英文/数字词元
     tokens = set(re.findall(r"[a-z0-9]{2,}", q))
     zh_seq = "".join(re.findall(r"[\u4e00-\u9fff]+", q))
     for i in range(max(0, len(zh_seq) - 1)):
@@ -206,8 +239,9 @@ def build_memory_prompt_block(
     query: str = "",
     max_chars: int = 4200,
     include_recent_dialogue: bool = True,
+    redact_enabled: bool = True,
 ) -> str:
-    """构建永不截断最新记忆的长期记忆提示块，支持按问题相关性召回与跨重连对话衔接。"""
+    """构建永不截断最新记忆的长期记忆提示块，支持按问题相关性召回、对话衔接与出境 PII 脱敏。"""
     parts: list[str] = []
     user_mem = read_user_memory().strip()
     if user_mem:
@@ -216,10 +250,8 @@ def build_memory_prompt_block(
             parts.append(static_head[:1500])
 
         if dynamic_entries:
-            # 始终保留最新 20 条动态记忆（取尾部，彻底修复旧版 [:2400] 丢弃最新记忆的 Bug）
             recent_entries = dynamic_entries[-20:]
             selected_set = set(recent_entries)
-            # 若提供了当前问题，从更早的历史记忆中额外按相关性召回最多 6 条
             older_entries = dynamic_entries[:-20]
             recalled_entries: list[str] = []
             if query and older_entries:
@@ -244,7 +276,7 @@ def build_memory_prompt_block(
 
     if SHARED_MEMORY_PATH.exists():
         try:
-            shared = SHARED_MEMORY_PATH.read_text(encoding="utf-8").strip()
+            shared = SHARED_MEMORY_PATH.read_text(encoding="utf-8", errors="replace").strip()
             if shared:
                 parts.append("【本机共享长期约定（只读参考）】\n" + shared[:600])
         except Exception:
@@ -264,10 +296,10 @@ def build_memory_prompt_block(
 
     merged = "\n\n".join(parts).strip()
     if len(merged) > max_chars:
-        # 优先保留尾部（最新记忆与最近对话）
         merged = merged[:900] + "\n...\n" + merged[-(max_chars - 920) :]
-    return (
+    block = (
         "\n\n【用户长期记忆与身份档案（你认识这位用户，务必牢记以下已确认背景与最近对话，严禁编造未记录的隐私）】\n"
         + merged
         + "\n"
     )
+    return redact_pii(block, enabled=redact_enabled)

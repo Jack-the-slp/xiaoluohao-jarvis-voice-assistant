@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import html
+import os
 import re
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -72,14 +73,15 @@ def render_wechat_body_html(
 ) -> str:
     """生成可直接粘贴进微信公众号编辑器的纯内联样式 HTML 片段。"""
     now_str = datetime.now(TZ_SHANGHAI).strftime("%Y-%m-%d %H:%M")
-    title = (question or "Echo 知识整理").strip()[:42]
+    brand = (os.getenv("JARVIS_ASSISTANT_NAME", "小螺号-贾维斯") or "小螺号-贾维斯").strip()
+    title = (question or f"{brand} 知识整理").strip()[:42]
 
     blocks: list[str] = []
     # 顶部杂志感题头
     blocks.append(
         f'<section style="margin:0 0 16px;padding:16px 18px;background:linear-gradient(135deg,#f0fdfa 0%,#f8fafc 100%);'
         f'border-left:4px solid #0f766e;border-radius:10px;">'
-        f'<p style="margin:0 0 6px;font-size:11.5px;font-weight:700;color:#0f766e;letter-spacing:1px;">ECHO · 知识整理卡片</p>'
+        f'<p style="margin:0 0 6px;font-size:11.5px;font-weight:700;color:#0f766e;letter-spacing:1px;">{html.escape(brand)} · 知识整理卡片</p>'
         f'<h2 style="margin:0 0 6px;font-size:18px;line-height:1.45;color:#0f172a;font-weight:700;">{html.escape(title)}</h2>'
         f'<p style="margin:0;font-size:12px;color:#64748b;">整理时间：{now_str}</p>'
         f'</section>'
@@ -173,7 +175,7 @@ def render_wechat_body_html(
         )
 
     blocks.append(
-        '<p style="margin:16px 0 0;font-size:11.5px;color:#94a3b8;text-align:center;">— 由 Echo 个人知识助理自动排版生成 —</p>'
+        f'<p style="margin:16px 0 0;font-size:11.5px;color:#94a3b8;text-align:center;">— 由 {html.escape(brand)} 自动排版生成 —</p>'
     )
 
     return (
@@ -190,7 +192,8 @@ def render_standalone_preview_page(
 ) -> tuple[str, str]:
     """返回 (full_preview_html_page, wechat_body_html_fragment)。"""
     body_html = render_wechat_body_html(question, answer, evidence)
-    safe_title = html.escape((question or "Echo 公众号排版预览").strip()[:48])
+    brand = (os.getenv("JARVIS_ASSISTANT_NAME", "小螺号-贾维斯") or "小螺号-贾维斯").strip()
+    safe_title = html.escape((question or f"{brand} 公众号排版预览").strip()[:48])
 
     page_html = f"""<!DOCTYPE html>
 <html lang="zh-CN">
