@@ -69,8 +69,8 @@ def build_chunks(
                     source_path=source_path,
                     line_start=buf[0].line_no,
                     line_end=buf[-1].line_no,
-                    timestamp_start=buf[0].timestamp,
-                    timestamp_end=buf[-1].timestamp,
+                    timestamp_start=min(buf, key=lambda r: r.epoch_sec).timestamp,
+                    timestamp_end=max(buf, key=lambda r: r.epoch_sec).timestamp,
                     speakers=speakers,
                     text=combined,
                 )

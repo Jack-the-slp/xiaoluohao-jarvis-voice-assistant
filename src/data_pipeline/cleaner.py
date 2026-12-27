@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+from itertools import islice
 import json
 import re
 from dataclasses import dataclass
@@ -98,31 +99,34 @@ def text_fingerprint(text: str) -> str:
     return hashlib.sha1(normalized.encode("utf-8")).hexdigest()[:16]
 
 
-def _read_lines_resilient(file_path: Path) -> list[str]:
-    for enc in ("utf-8-sig", "utf-8", "gb18030"):
+def _read_lines_resilient(file_path: Path, start: int, end: int | None) -> list[str]:
+    # 回源只读取目标行范围，编码和行号与入库保持一致。
+    for enc, errors in (("utf-8-sig", "strict"), ("gb18030", "strict"), ("utf-8", "replace")):
         try:
-            return file_path.read_text(encoding=enc).splitlines()
+            with file_path.open("r", encoding=enc, errors=errors) as stream:
+                return list(islice(stream, start - 1, end))
         except UnicodeDecodeError:
             continue
-    return file_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    return []
 
 
 def load_and_clean_jsonl(
     file_path: Path,
     raw_root: Path,
     source_type: str,
+    *, line_start: int = 1, line_end: int | None = None,
 ) -> list[CleanRecord]:
     """读取原始 JSONL 文件，过滤噪声并严格保留 1-indexed 原始行号；单行损坏自动跳过不崩全库。"""
     rel_path = file_path.relative_to(raw_root).as_posix()
     records: list[CleanRecord] = []
     try:
         fallback_dt = datetime.fromtimestamp(file_path.stat().st_mtime, TZ_SHANGHAI)
-        lines = _read_lines_resilient(file_path)
+        lines = _read_lines_resilient(file_path, line_start, line_end)
     except OSError as exc:
         print(f"[Cleaner Warning] 跳过无法读取的文件 {rel_path}: {exc}")
         return []
 
-    for idx, line in enumerate(lines, start=1):
+    for idx, line in enumerate(lines, start=line_start):
         raw = line.strip()
         if not raw:
             continue
@@ -161,10 +165,10 @@ def deduplicate_records(
     window_sec = window_minutes * 60
     sorted_recs = sorted(records, key=lambda r: r.epoch_sec)
     kept: list[CleanRecord] = []
-    last_seen: dict[str, int] = {}
+    last_seen: dict[tuple[str, str], int] = {}
 
     for rec in sorted_recs:
-        key = rec.content_hash
+        key = (rec.source_type, rec.content_hash)
         if key in last_seen:
             prev_idx = last_seen[key]
             prev = kept[prev_idx]

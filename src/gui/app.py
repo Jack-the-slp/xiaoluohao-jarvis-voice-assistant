@@ -345,6 +345,7 @@ class JarvisDesktopState:
         return {
             "version": self.settings["app"]["version"],
             "privacy_mode": self.settings["app"]["privacy_mode"],
+            "offline_model": self.settings["models"]["reasoning"]["offline_fallback"],
             "voice_state": self.voice_state,
             "voice_running": bool(self.gateway and self.gateway.is_running),
             "has_api_key": has_key,
@@ -354,6 +355,7 @@ class JarvisDesktopState:
             "openrouter_key_masked": _mask_key(or_key) if has_or_key else "",
             "openrouter_model": self.openrouter_model,
             "magpie_base_url": self.magpie_base_url,
+            "has_magpie_key": is_valid_api_key(os.getenv("MAGPIE_API_KEY")),
             "magpie_model": self.magpie_model,
             "custom_base_url": self.custom_base_url,
             "custom_model": self.custom_model,
@@ -406,7 +408,9 @@ class JarvisDesktopState:
             if not (self.gateway and self.gateway.is_running):
                 return
             await self.stop_voice(broadcast_idle=False)
-            await self.start_voice()
+            started = await self.start_voice()
+            if not started.get("ok"):
+                notice = started.get("error") or "语音重连失败，请重新启动语音对话。"
             await self.broadcast({
                 "type": "status_sync",
                 "status": await asyncio.to_thread(self.get_status_payload),
@@ -751,126 +755,114 @@ async def api_settings(request: Request) -> JSONResponse:
         elif not isinstance(value, str) or "".join(value.splitlines()) != value or "\x00" in value:
             return JSONResponse({"ok": False, "error": "设置值必须是单行文本"}, status_code=400)
 
-    if body.get("clear_api_key"):
-        updates["GEMINI_API_KEY"] = ""
-    elif "api_key" in body and str(body["api_key"]).strip():
-        updates["GEMINI_API_KEY"] = str(body["api_key"]).strip()
+    # 先暂存变更。磁盘写入失败时不切换设备、模型、运行模式或语音会话。
+    for field, key in (
+        ("api_key", "GEMINI_API_KEY"), ("openrouter_api_key", "OPENROUTER_API_KEY"),
+        ("custom_api_key", "CUSTOM_OPENAI_API_KEY"), ("magpie_api_key", "MAGPIE_API_KEY"),
+    ):
+        if body.get("clear_" + field):
+            updates[key] = ""
+        elif body.get(field, "").strip():
+            updates[key] = body[field].strip()
 
-    if body.get("clear_openrouter_api_key"):
-        updates["OPENROUTER_API_KEY"] = ""
-    elif "openrouter_api_key" in body and str(body["openrouter_api_key"]).strip():
-        updates["OPENROUTER_API_KEY"] = str(body["openrouter_api_key"]).strip()
+    pending: dict[str, Any] = {}
+    choices = {
+        "text_provider": ("gemini", "openrouter", "magpie", "custom"),
+        "retrieval_mode": ("fast", "cuda"),
+        "reply_mode": ("summary", "detail"),
+        "assistant_avatar": ("male", "female", "ironman"),
+        "tts_engine": ("kokoro", "cosyvoice2", "windows", "gemini"),
+    }
+    for field, key in (
+        ("text_provider", "JARVIS_TEXT_PROVIDER"), ("custom_base_url", "CUSTOM_OPENAI_BASE_URL"),
+        ("custom_model", "CUSTOM_OPENAI_MODEL"), ("magpie_base_url", "MAGPIE_BASE_URL"),
+        ("magpie_model", "MAGPIE_MODEL"), ("openrouter_model", "OPENROUTER_MODEL"),
+        ("voice_model", "JARVIS_VOICE_MODEL"), ("reasoning_model", "JARVIS_REASONING_MODEL"),
+        ("retrieval_mode", "JARVIS_RETRIEVAL_MODE"), ("reply_mode", "JARVIS_REPLY_MODE"),
+        ("assistant_name", "JARVIS_ASSISTANT_NAME"), ("assistant_avatar", "JARVIS_ASSISTANT_AVATAR"),
+        ("tts_engine", "JARVIS_TTS_ENGINE"), ("kokoro_voice", "JARVIS_KOKORO_VOICE"),
+        ("gemini_voice", "JARVIS_GEMINI_VOICE"),
+    ):
+        value = body.get(field, "").strip()
+        if not value:
+            continue
+        if field in choices:
+            value = value.lower()
+            if value not in choices[field]:
+                return JSONResponse({"ok": False, "error": f"设置选项无效：{field}"}, status_code=400)
+        if field == "assistant_name":
+            value = value[:24]
+        pending[field] = updates[key] = value
+    for field in ("input_device", "output_device"):
+        if field in body:
+            device = None if body[field] in (None, "", "default") else int(body[field])
+            pending[field] = device
+            updates["JARVIS_" + field.upper()] = "" if device is None else str(device)
+    for field, key in (
+        ("headset_mode", "JARVIS_HEADSET_MODE"), ("auto_web_fallback", "JARVIS_AUTO_WEB_FALLBACK"),
+        ("auto_watch_inbox", "JARVIS_AUTO_WATCH_INBOX"), ("auto_speak_replies", "JARVIS_AUTO_SPEAK"),
+    ):
+        if field in body:
+            pending[field] = body[field]
+            updates[key] = "true" if body[field] else "false"
 
-    if "text_provider" in body and str(body["text_provider"]).strip().lower() in ("gemini", "openrouter", "magpie", "custom"):
-        state.text_provider = str(body["text_provider"]).strip().lower()
-        updates["JARVIS_TEXT_PROVIDER"] = state.text_provider
-    if "custom_base_url" in body and str(body["custom_base_url"]).strip():
-        state.custom_base_url = str(body["custom_base_url"]).strip()
-        updates["CUSTOM_OPENAI_BASE_URL"] = state.custom_base_url
-    if "custom_model" in body and str(body["custom_model"]).strip():
-        state.custom_model = str(body["custom_model"]).strip()
-        updates["CUSTOM_OPENAI_MODEL"] = state.custom_model
-    if body.get("clear_custom_api_key"):
-        updates["CUSTOM_OPENAI_API_KEY"] = ""
-    elif "custom_api_key" in body and str(body["custom_api_key"]).strip():
-        updates["CUSTOM_OPENAI_API_KEY"] = str(body["custom_api_key"]).strip()
-    if "magpie_base_url" in body and str(body["magpie_base_url"]).strip():
-        state.magpie_base_url = str(body["magpie_base_url"]).strip()
-        updates["MAGPIE_BASE_URL"] = state.magpie_base_url
-    if "magpie_model" in body and str(body["magpie_model"]).strip():
-        state.magpie_model = str(body["magpie_model"]).strip()
-        updates["MAGPIE_MODEL"] = state.magpie_model
-    if body.get("clear_magpie_api_key"):
-        updates["MAGPIE_API_KEY"] = ""
-    elif "magpie_api_key" in body and str(body["magpie_api_key"]).strip():
-        updates["MAGPIE_API_KEY"] = str(body["magpie_api_key"]).strip()
-    if "openrouter_model" in body and str(body["openrouter_model"]).strip():
-        state.openrouter_model = str(body["openrouter_model"]).strip()
-        updates["OPENROUTER_MODEL"] = state.openrouter_model
-    voice_config_changed = False
-    if "voice_model" in body and str(body["voice_model"]).strip():
-        next_vm = str(body["voice_model"]).strip()
-        if next_vm != state.voice_model:
-            voice_config_changed = True
-        state.voice_model = next_vm
-        updates["JARVIS_VOICE_MODEL"] = state.voice_model
-    if "reasoning_model" in body and str(body["reasoning_model"]).strip():
-        state.reasoning_model = str(body["reasoning_model"]).strip()
-        updates["JARVIS_REASONING_MODEL"] = state.reasoning_model
-    if "retrieval_mode" in body and body["retrieval_mode"] in ("fast", "cuda"):
-        changed = state.retrieval_mode != body["retrieval_mode"]
-        state.retrieval_mode = body["retrieval_mode"]
-        updates["JARVIS_RETRIEVAL_MODE"] = state.retrieval_mode
-        if changed:
-            if state.retrieval_mode == "cuda":
-                await asyncio.to_thread(local_tts_manager.unload_cosyvoice)
-            state.rebuild_router()
-    if "input_device" in body:
-        val = body["input_device"]
+    changed = {name for name, value in pending.items() if getattr(state, name) != value}
+    for field, key, label in (
+        ("custom_base_url", "CUSTOM_OPENAI_API_KEY", "自定义接口"),
+        ("magpie_base_url", "MAGPIE_API_KEY", "Magpie"),
+    ):
+        if field not in changed:
+            continue
         try:
-            state.input_device = None if val in (None, "", "default") else int(val)
-        except (TypeError, ValueError):
-            return JSONResponse({"ok": False, "error": "无效的输入设备索引"}, status_code=400)
-        updates["JARVIS_INPUT_DEVICE"] = "" if state.input_device is None else str(state.input_device)
-    if "output_device" in body:
-        val = body["output_device"]
-        try:
-            state.output_device = None if val in (None, "", "default") else int(val)
-        except (TypeError, ValueError):
-            return JSONResponse({"ok": False, "error": "无效的输出设备索引"}, status_code=400)
-        updates["JARVIS_OUTPUT_DEVICE"] = "" if state.output_device is None else str(state.output_device)
-    if "headset_mode" in body:
-        state.headset_mode = bool(body["headset_mode"])
-        updates["JARVIS_HEADSET_MODE"] = "true" if state.headset_mode else "false"
-        if state.gateway:
-            state.gateway.headset_mode = state.headset_mode
-    if "auto_web_fallback" in body:
-        state.auto_web_fallback = bool(body["auto_web_fallback"])
-        updates["JARVIS_AUTO_WEB_FALLBACK"] = "true" if state.auto_web_fallback else "false"
-    if "auto_watch_inbox" in body:
-        state.auto_watch_inbox = bool(body["auto_watch_inbox"])
-        updates["JARVIS_AUTO_WATCH_INBOX"] = "true" if state.auto_watch_inbox else "false"
-    if "reply_mode" in body and str(body["reply_mode"]).strip().lower() in ("summary", "detail"):
-        state.reply_mode = str(body["reply_mode"]).strip().lower()
-        updates["JARVIS_REPLY_MODE"] = state.reply_mode
-        if state.gateway and state.gateway.is_running:
-            await state.gateway.set_reply_mode_live(state.reply_mode)
-    if "assistant_name" in body and str(body["assistant_name"]).strip():
-        state.assistant_name = str(body["assistant_name"]).strip()[:24]
-        updates["JARVIS_ASSISTANT_NAME"] = state.assistant_name
-    if "assistant_avatar" in body and str(body["assistant_avatar"]).strip().lower() in ("male", "female", "ironman"):
-        next_av = str(body["assistant_avatar"]).strip().lower()
-        if next_av != state.assistant_avatar:
-            voice_config_changed = True
-        state.assistant_avatar = next_av
-        updates["JARVIS_ASSISTANT_AVATAR"] = state.assistant_avatar
-    if "tts_engine" in body and str(body["tts_engine"]).strip().lower() in ("kokoro", "cosyvoice2", "windows", "gemini"):
-        prev_engine = state.tts_engine
-        state.tts_engine = str(body["tts_engine"]).strip().lower()
-        updates["JARVIS_TTS_ENGINE"] = state.tts_engine
-        if prev_engine == "cosyvoice2" and state.tts_engine != "cosyvoice2":
-            asyncio.create_task(asyncio.to_thread(local_tts_manager.unload_cosyvoice))
-    if "kokoro_voice" in body and str(body["kokoro_voice"]).strip():
-        state.kokoro_voice = str(body["kokoro_voice"]).strip()
-        updates["JARVIS_KOKORO_VOICE"] = state.kokoro_voice
-    if "gemini_voice" in body and str(body["gemini_voice"]).strip():
-        next_gv = str(body["gemini_voice"]).strip()
-        if next_gv != state.gemini_voice:
-            voice_config_changed = True
-        state.gemini_voice = next_gv
-        updates["JARVIS_GEMINI_VOICE"] = state.gemini_voice
-    if "auto_speak_replies" in body:
-        state.auto_speak_replies = bool(body["auto_speak_replies"])
-        updates["JARVIS_AUTO_SPEAK"] = "true" if state.auto_speak_replies else "false"
+            endpoint = urlparse(pending[field])
+            valid = endpoint.scheme in ("http", "https") and endpoint.hostname and endpoint.username is None
+            if not valid or endpoint.port == 0:
+                raise ValueError()
+        except ValueError:
+            return JSONResponse({"ok": False, "error": f"{label}地址无效，请填写完整的 HTTP 或 HTTPS 地址。"}, status_code=400)
+        if (pending[field].rstrip("/") != getattr(state, field).rstrip("/")
+                and is_valid_api_key(os.getenv(key)) and key not in updates):
+            return JSONResponse({
+                "ok": False,
+                "error": f"{label}地址已变更，请填写对应的新密钥，或勾选清除原密钥后再保存。",
+            }, status_code=409)
 
+    voice_config_changed = bool(changed & {
+        "voice_model", "assistant_avatar", "gemini_voice", "input_device", "output_device",
+    })
+    key_changed = "GEMINI_API_KEY" in updates and updates["GEMINI_API_KEY"] != os.getenv("GEMINI_API_KEY", "")
+    unload_cosy = "tts_engine" in changed and state.tts_engine == "cosyvoice2"
     if updates:
-        _save_env_updates(updates)
+        try:
+            _save_env_updates(updates)
+        except OSError:
+            return JSONResponse(
+                {"ok": False, "error": "无法保存设置，已保留原配置。请检查 .env 写入权限和磁盘空间。"},
+                status_code=500,
+            )
+        for name, value in pending.items():
+            setattr(state, name, value)
         state._models_cache = None
 
+    if "retrieval_mode" in changed:
+        if state.retrieval_mode == "cuda":
+            await asyncio.to_thread(local_tts_manager.unload_cosyvoice)
+            unload_cosy = False
+        state.rebuild_router()
+    if unload_cosy:
+        asyncio.create_task(asyncio.to_thread(local_tts_manager.unload_cosyvoice))
+    if "headset_mode" in changed and state.gateway:
+        state.gateway.headset_mode = state.headset_mode
+
     voice_reconnected = False
-    if voice_config_changed and state.gateway and state.gateway.is_running:
-        state.schedule_smooth_reconnect("已切换语音配置，已自动为您平滑重连。")
-        voice_reconnected = True
+    if state.gateway and state.gateway.is_running:
+        if key_changed and not is_valid_api_key(updates["GEMINI_API_KEY"]):
+            await state.stop_voice()
+        elif voice_config_changed or key_changed:
+            state.schedule_smooth_reconnect("已切换语音配置，正在重新连接。")
+            voice_reconnected = True
+        elif "reply_mode" in changed:
+            await state.gateway.set_reply_mode_live(state.reply_mode)
 
     payload = await asyncio.to_thread(state.get_status_payload)
     await state.broadcast({"type": "status_sync", "status": payload})
@@ -992,7 +984,9 @@ async def api_chat(request: Request) -> JSONResponse:
         if act_res.get("proposal"):
             await state.broadcast({"type": "action_proposal", "proposal": act_res["proposal"]})
 
-    saved_mems = await asyncio.to_thread(auto_extract_memory_from_turn, query, result.get("answer", ""))
+    saved_mems = []
+    if not source_id and not result.get("action_kind"):
+        saved_mems = await asyncio.to_thread(auto_extract_memory_from_turn, query, result.get("answer", ""))
     if saved_mems:
         summary_txt = "；".join(str(x.get("message", "")).replace("已记住：", "") for x in saved_mems)
         await state.broadcast({"type": "system", "message": f"🧠 已自动记住：{summary_txt}"})
@@ -1125,6 +1119,24 @@ async def api_action_cancel(request: Request) -> JSONResponse:
     return JSONResponse(res)
 
 
+async def _finish_knowledge_update(result: dict[str, Any], *, reindex: bool, saved: bool) -> JSONResponse:
+    """区分资料保存和索引更新，避免建库失败时用户反复提交同一份资料。"""
+    if not result.get("ok"):
+        return JSONResponse(result, status_code=400)
+    if reindex:
+        try:
+            result["rebalance_stats"] = await asyncio.to_thread(state.run_rebalance_sync)
+        except Exception:
+            state.invalidate_source_cache()
+            message = "索引更新失败，请检查磁盘空间和检索模式，再点击「重建索引」。"
+            if saved:
+                message = "资料已保存，无需重复导入。" + message
+            return JSONResponse({**result, "ok": False, "saved": saved, "error": message}, status_code=500)
+    status = await asyncio.to_thread(state.get_status_payload)
+    await state.broadcast({"type": "status_sync", "status": status})
+    return JSONResponse({**result, "status": status})
+
+
 async def api_knowledge_import(request: Request) -> JSONResponse:
     """将粘贴的文本或 JSONL 规范写入 data/raw_readonly/<source_id>/ 并立即切块建索引。"""
     body, err = await _read_json_dict(request)
@@ -1135,8 +1147,8 @@ async def api_knowledge_import(request: Request) -> JSONResponse:
     speaker = str(body.get("speaker", "我")).strip() or "我"
     title = str(body.get("title", "import")).strip() or "import"
 
-    if source_id not in state.sources:
-        return JSONResponse({"ok": False, "error": f"未知数据源：{source_id}"}, status_code=400)
+    if not state.sources.get(source_id, {}).get("enabled"):
+        return JSONResponse({"ok": False, "error": "数据源不可用"}, status_code=400)
     if not raw_content:
         return JSONResponse({"ok": False, "error": "导入内容不能为空"}, status_code=400)
 
@@ -1176,25 +1188,13 @@ async def api_knowledge_import(request: Request) -> JSONResponse:
         return JSONResponse({"ok": False, "error": "未解析出有效文本行"}, status_code=400)
 
     out_file.write_text("\n".join(jsonl_lines) + "\n", encoding="utf-8")
-    stats = await asyncio.to_thread(state.run_rebalance_sync)
-    status = await asyncio.to_thread(state.get_status_payload)
-    await state.broadcast({"type": "status_sync", "status": status})
-    return JSONResponse(
-        {
-            "ok": True,
-            "file": out_file.relative_to(raw_root).as_posix(),
-            "lines_written": len(jsonl_lines),
-            "rebalance_stats": stats,
-            "status": status,
-        }
-    )
+    return await _finish_knowledge_update({
+        "ok": True, "file": out_file.relative_to(raw_root).as_posix(), "lines_written": len(jsonl_lines),
+    }, reindex=True, saved=True)
 
 
 async def api_knowledge_reindex(_request: Request) -> JSONResponse:
-    stats = await asyncio.to_thread(state.run_rebalance_sync)
-    status = await asyncio.to_thread(state.get_status_payload)
-    await state.broadcast({"type": "status_sync", "status": status})
-    return JSONResponse({"ok": True, "rebalance_stats": stats, "status": status})
+    return await _finish_knowledge_update({"ok": True}, reindex=True, saved=False)
 
 
 async def api_wechat_inbox_open(_request: Request) -> JSONResponse:
@@ -1211,16 +1211,10 @@ async def api_wechat_inbox_import(request: Request) -> JSONResponse:
     if not state.sources.get(source_id, {}).get("enabled"):
         return JSONResponse({"ok": False, "error": "数据源不可用"}, status_code=400)
     res = await asyncio.to_thread(
-        import_wechat_folder,
-        DEFAULT_INBOX_DIR,
-        source_id,
-        state.retrieval_mode != "cuda",
-        False,
+        import_wechat_folder, DEFAULT_INBOX_DIR, source_id,
+        state.retrieval_mode != "cuda", False, rebalance=False,
     )
-    state.invalidate_source_cache()
-    status = await asyncio.to_thread(state.get_status_payload)
-    await state.broadcast({"type": "status_sync", "status": status})
-    return JSONResponse({**res, "status": status})
+    return await _finish_knowledge_update(res, reindex=bool(res.get("imported_files")), saved=True)
 
 
 async def api_universal_inbox_open(_request: Request) -> JSONResponse:
@@ -1230,17 +1224,16 @@ async def api_universal_inbox_open(_request: Request) -> JSONResponse:
 
 
 async def api_universal_inbox_scan(_request: Request) -> JSONResponse:
-    res = await asyncio.to_thread(scan_all_inboxes, state.retrieval_mode != "cuda", False)
-    state.invalidate_source_cache()
-    status = await asyncio.to_thread(state.get_status_payload)
-    await state.broadcast({"type": "status_sync", "status": status})
-    return JSONResponse({**res, "status": status})
+    res = await asyncio.to_thread(scan_all_inboxes, state.retrieval_mode != "cuda", False, rebalance=False)
+    return await _finish_knowledge_update(res, reindex=bool(res.get("imported_files")), saved=True)
 
 
 async def api_knowledge_upload(request: Request) -> JSONResponse:
     """接收前端多格式文件上传（PDF/Word/HTML/MD/TXT/CSV/JSON/ZIP）并切块入库。"""
     async with request.form(max_files=1, max_fields=8) as form:
         source_id = str(form.get("source_id") or "articles").strip()
+        if not state.sources.get(source_id, {}).get("enabled"):
+            return JSONResponse({"ok": False, "error": "数据源不可用"}, status_code=400)
         upload = form.get("file")
         if upload is None or not hasattr(upload, "read"):
             return JSONResponse({"ok": False, "error": "请选择要导入的文件"}, status_code=400)
@@ -1260,14 +1253,9 @@ async def api_knowledge_upload(request: Request) -> JSONResponse:
             state.retrieval_mode != "cuda",
             False,
         )
-        if res.get("ok"):
-            res["rebalance_stats"] = await asyncio.to_thread(state.run_rebalance_sync)
     except Exception as exc:
         return JSONResponse({"ok": False, "error": f"解析失败：{exc}"}, status_code=400)
-    state.invalidate_source_cache()
-    status = await asyncio.to_thread(state.get_status_payload)
-    await state.broadcast({"type": "status_sync", "status": status})
-    return JSONResponse({**res, "status": status})
+    return await _finish_knowledge_update(res, reindex=True, saved=True)
 
 
 async def api_knowledge_import_folder(request: Request) -> JSONResponse:
@@ -1277,6 +1265,8 @@ async def api_knowledge_import_folder(request: Request) -> JSONResponse:
         return err or JSONResponse({"ok": False, "error": "请求无效"}, status_code=400)
     folder = str(body.get("folder", "")).strip().strip('"').strip("'")
     source_id = str(body.get("source_id", "articles")).strip() or "articles"
+    if not state.sources.get(source_id, {}).get("enabled"):
+        return JSONResponse({"ok": False, "error": "数据源不可用"}, status_code=400)
     if not folder:
         return JSONResponse({"ok": False, "error": "请填写文件夹路径"}, status_code=400)
     res = await asyncio.to_thread(
@@ -1287,12 +1277,7 @@ async def api_knowledge_import_folder(request: Request) -> JSONResponse:
         False,
         False,
     )
-    if res.get("ok") and int(res.get("imported_files", 0) or 0) > 0:
-        res["rebalance_stats"] = await asyncio.to_thread(state.run_rebalance_sync)
-    state.invalidate_source_cache()
-    status = await asyncio.to_thread(state.get_status_payload)
-    await state.broadcast({"type": "status_sync", "status": status})
-    return JSONResponse({**res, "status": status})
+    return await _finish_knowledge_update(res, reindex=bool(res.get("imported_files")), saved=True)
 
 
 async def api_tts_speak(request: Request) -> JSONResponse:

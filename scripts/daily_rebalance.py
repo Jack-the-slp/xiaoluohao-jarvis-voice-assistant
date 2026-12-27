@@ -13,7 +13,7 @@ if str(ROOT) not in sys.path:
 
 from src.common.config import load_settings, load_sources, resolve_path
 from src.data_pipeline.chunker import build_chunks
-from src.data_pipeline.cleaner import CleanRecord, deduplicate_records, load_and_clean_jsonl
+from src.data_pipeline.cleaner import CleanRecord, deduplicate_records, load_and_clean_jsonl, normalize_timestamp
 from src.data_pipeline.tiering import apply_tiering, build_hot_context_snapshot
 from src.retrieval.embedder import LocalEmbedder
 from src.retrieval.fts_store import FTSStore
@@ -40,19 +40,14 @@ def run_rebalance(
             src_dir = raw_root / cfg["relative_dir"]
             if not src_dir.exists():
                 continue
+            cutoff = normalize_timestamp(cfg["cutoff_time"])[1]
             for jsonl_file in sorted(src_dir.rglob("*.jsonl")):
-                all_records.extend(load_and_clean_jsonl(jsonl_file, raw_root, source_type=sid))
+                records = load_and_clean_jsonl(jsonl_file, raw_root, source_type=sid)
+                all_records.extend(r for r in records if r.epoch_sec >= cutoff)
 
         deduped = deduplicate_records(
             all_records,
             window_minutes=int(settings["chunking"]["dedup_window_minutes"]),
-        )
-
-        _, hot_count = build_hot_context_snapshot(
-            deduped,
-            output_path=resolve_path(settings["paths"]["hot_context_file"], base_root),
-            hot_days=int(settings["tiering"]["hot_days"]),
-            max_chars=int(settings["tiering"]["hot_max_chars"]),
         )
 
         compact_max = int(settings["chunking"]["compact"]["max_chars"])
@@ -90,12 +85,19 @@ def run_rebalance(
             dim=int(embed_cfg["truncate_dim"]),
         )
 
-        fts.replace_all_chunks(to_index)
         vectors = active_embedder.encode_documents(
             [c.text for c in to_index],
             titles=[c.source_path for c in to_index],
         )
         vec.replace_all_chunks(to_index, vectors)
+        fts.replace_all_chunks(to_index)
+
+        _, hot_count = build_hot_context_snapshot(
+            deduped,
+            output_path=resolve_path(settings["paths"]["hot_context_file"], base_root),
+            hot_days=int(settings["tiering"]["hot_days"]),
+            max_chars=int(settings["tiering"]["hot_max_chars"]),
+        )
 
         return {
             "raw_records": len(all_records),

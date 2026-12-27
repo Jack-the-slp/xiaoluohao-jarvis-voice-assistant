@@ -9,12 +9,13 @@ import json
 import shutil
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 from scripts.daily_rebalance import run_rebalance
 from src.common.config import PROJECT_ROOT
 from src.common.privacy import redact_pii
-from src.dbskill.mcp_server import DBSkillRouter
+from src.dbskill.mcp_server import DBSkillRouter, _normalize_opt_date
 from src.orchestrator.engine import JarvisOrchestrator
 
 
@@ -90,6 +91,68 @@ class TestJarvisPipeline(unittest.TestCase):
         )
         self.assertNotIn("error", res)
         self.assertTrue(len(res["hits"]) >= 1)
+
+    def test_end_date_includes_fractional_seconds_but_respects_precise_times(self) -> None:
+        from src.data_pipeline.cleaner import normalize_timestamp
+
+        for day in ("2026-12-27", "2026/12/27", "2026年12月27日", "20261227"):
+            self.assertEqual(_normalize_opt_date(day, True), "2026-12-27T23:59:59.999999+08:00")
+        for instant in ("1798387200", "1798387200012", "2026-12-27T09:35:00+08:00"):
+            self.assertEqual(_normalize_opt_date(instant, True), normalize_timestamp(instant)[0])
+
+    def test_filtered_lines_and_citations_in_old_and_new_indexes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shutil.copytree(self.sandbox_root / "config", root / "config")
+            folder = root / "data/raw_readonly/qa_group"
+            folder.mkdir(parents=True)
+            rows = [
+                ("2021-01-01", "甲", "截止以前"), ("2025-10-03", "甲", "三号"),
+                ("2025-10-02T23:59:59.950+08:00", "甲乙", "二号"), ("2025-10-01", "甲", "一号"),
+            ]
+            file = folder / "example.jsonl"
+            file.write_text("\n".join(json.dumps({
+                "timestamp": t, "speaker": who, "text": "样例进度" + label,
+            }, ensure_ascii=False) for t, who, label in rows), encoding="utf-8-sig")
+            stats = run_rebalance(mock_models=True, root_dir=root)
+            self.assertEqual(stats["raw_records"], 3)
+            router = DBSkillRouter(mock_models=True, root_dir=root)
+            for filters, expected, nums in (
+                ({"speaker": "甲"}, "样例进度三号\n样例进度一号", "2,4"),
+                ({"speaker": "甲", "date_to": "2025-10-02"}, "样例进度一号", "4"),
+                ({"date_from": "2025-10-02", "date_to": "2025年10月2日"}, "样例进度二号", "3"),
+            ):
+                single = router.search_source("qa_group", "样例进度", **filters)["hits"]
+                multi = router.search_multi_sources(["qa_group", "wechat"], "样例进度", **filters)
+                for result in (single, multi):
+                    self.assertEqual([row["text"] for row in result], [expected])
+                    self.assertEqual(result[0]["citation"], "qa_group/example.jsonl:" + nums)
+            # 模拟已有索引在配置变更后跨越新的最早可查询日期。
+            router.sources["qa_group"]["cutoff_time"] = "2025-10-03T00:00:00+08:00"
+            hits = router.search_source("qa_group", "样例进度")["hits"]
+            self.assertEqual([h["text"] for h in hits], ["样例进度三号"])
+            hits = router.search_multi_sources(["qa_group", "wechat"], "样例进度")
+            self.assertEqual([h["text"] for h in hits], ["样例进度三号"])
+
+    def test_source_dedup_and_failed_vector_build(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shutil.copytree(self.sandbox_root / "config", root / "config")
+            for source in ("qa_group", "wechat"):
+                folder = root / "data/raw_readonly" / source
+                folder.mkdir(parents=True)
+                (folder / "demo.jsonl").write_text(json.dumps({
+                    "text": "共同记录", "speaker": "甲", "timestamp": "2025-11-01"
+                }), encoding="utf8")
+            stats = run_rebalance(mock_models=True, root_dir=root)
+            self.assertEqual(stats["deduped_records"], 2)
+            with patch("scripts.daily_rebalance.LocalVectorStore.replace_all_chunks", side_effect=OSError), \
+                 patch("scripts.daily_rebalance.FTSStore.replace_all_chunks") as fts, \
+                 patch("scripts.daily_rebalance.build_hot_context_snapshot") as hot:
+                with self.assertRaises(OSError):
+                    run_rebalance(mock_models=True, root_dir=root)
+                fts.assert_not_called()
+                hot.assert_not_called()
 
     def test_pii_redaction(self) -> None:
         masked = redact_pii("联系电话 13812345678，邮箱 testuser@example.com", enabled=True)

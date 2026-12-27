@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import re
@@ -25,6 +26,14 @@ from src.data_pipeline.universal_importer import (
     scan_all_inboxes,
 )
 from src.dbskill.mcp_server import DBSkillRouter
+
+
+def _is_loopback_url(url: str) -> bool:
+    try:
+        host = (urlparse(url).hostname or "").rstrip(".")
+        return host == "localhost" or ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 class JarvisOrchestrator:
@@ -85,6 +94,20 @@ class JarvisOrchestrator:
             )
         )
 
+    @staticmethod
+    def _refers_to_previous(query: str) -> bool:
+        """详细程度与追问分开判断，带新主题的提问不沿用旧证据。"""
+        q = re.sub(r"[\s，,。！？!?、]", "", query)
+        if len(q) > 40 or not JarvisOrchestrator._is_expand_request(query):
+            return False
+        remainder = re.sub(
+            r"请|麻烦|帮我|能不能|能否|再|继续|把|就|针对|对|刚才|上面|上一个|上一条|"
+            r"上次|前面|这点|这一点|这个问题|这个|的|第[一二三四五六七八九十\d]+[点条项个步]|"
+            r"详细|具体|深入|展开|细说|讲透|解答|解释|多说点|说|讲|谈谈|分析|一下|一些|点|些|吧|吗",
+            "", q,
+        )
+        return not remainder
+
     def _build_style_directive(self, reply_mode: str, is_expand: bool) -> str:
         if reply_mode == "detail" or is_expand:
             return (
@@ -133,9 +156,32 @@ class JarvisOrchestrator:
             )
         )
 
+    def _try_todo(self, q: str) -> dict[str, Any] | None:
+        # 1) 记待办 / 提醒
+        m_todo = re.match(r"^(?:请)?(?:帮我)?(?:记(?:一个|个|一)?待办|添加待办|加个?待办|提醒我)[:：\s]*([^：:\s].*)$", q)
+        if m_todo and not q.endswith(("?", "？")):
+            res = self.actions.add_todo(m_todo.group(1))
+            return {"kind": "todo", "action_result": res, "answer": res.get("message") or res.get("error") or "未能记录待办。"}
+
+        # 2) 查看待办
+        if re.match(r"^(?:帮我)?(?:查看|列出|看看|有什么)(?:我的)?待办(?:事项|列表)?[。！？!?]?$", q):
+            todos = self.actions.list_todos()
+            open_todos = [t for t in todos if not t.get("done")]
+            if not open_todos:
+                ans = "当前没有未完成的待办事项。"
+            else:
+                lines = [f"{idx}. {t['content']}" for idx, t in enumerate(open_todos[:10], start=1)]
+                ans = f"当前有 {len(open_todos)} 条未完成待办：\n" + "\n".join(lines)
+            return {"kind": "todo_list", "action_result": {"ok": True, "todos": open_todos}, "answer": ans}
+
+        return None
+
     def _try_direct_action(self, query: str, *, offline: bool = False) -> dict[str, Any] | None:
         """识别明确指令型日常动作（记待办、搜网页、打开网页/软件、记笔记、整理文件夹）。"""
         q = query.strip()
+        todo = self._try_todo(q)
+        if todo is not None:
+            return todo
         is_question = self._is_interrogative_query(q)
 
         # 0) 写入长期记忆（记住：... / 以后叫我...）
@@ -145,7 +191,7 @@ class JarvisOrchestrator:
             if q.startswith(("以后叫我", "以后称呼我")):
                 fact = f"用户希望以后称呼为：{fact}"
             res = append_memory_fact(fact, category="文字对话")
-            return {"kind": "memory", "action_result": res, "answer": res.get("message", "已写入长期记忆。")}
+            return {"kind": "memory", "action_result": res, "answer": res.get("message") or res.get("error") or "未能写入长期记忆。"}
 
         # 0.5) 助手自我改名 / 切换男生女生形象
         m_rename = re.match(
@@ -280,23 +326,6 @@ class JarvisOrchestrator:
                     "answer": f"已为你生成独立 HTML 页面「{res['title']}」并自动打开预览。\n文件路径：`{res['path']}`",
                 }
             return {"kind": "html_page", "action_result": res, "answer": f"生成 HTML 页面失败：{res.get('error', '未知错误')}"}
-
-        # 1) 记待办 / 提醒
-        m_todo = re.match(r"^(?:帮我)?(?:记一个?待办|添加待办|加个?待办|提醒我)[:：\s]*(.+)$", q)
-        if m_todo:
-            res = self.actions.add_todo(m_todo.group(1))
-            return {"kind": "todo", "action_result": res, "answer": res.get("message", "已记录待办。")}
-
-        # 2) 查看待办
-        if re.match(r"^(?:帮我)?(?:查看|列出|看看|有什么)(?:我的)?待办", q):
-            todos = self.actions.list_todos()
-            open_todos = [t for t in todos if not t.get("done")]
-            if not open_todos:
-                ans = "当前没有未完成的待办事项。"
-            else:
-                lines = [f"{idx}. {t['content']}" for idx, t in enumerate(open_todos[:10], start=1)]
-                ans = f"当前有 {len(open_todos)} 条未完成待办：\n" + "\n".join(lines)
-            return {"kind": "todo_list", "action_result": {"ok": True, "todos": open_todos}, "answer": ans}
 
         # 3) 搜索网页
         m_web = re.match(r"^(?:帮我)?(?:上网|去网上|搜索网页|百度一下|必应搜索|搜一下网页|网上搜一下?)[:：\s]*(.+)$", q)
@@ -440,8 +469,9 @@ class JarvisOrchestrator:
             recent = []
 
         # 若命中明确日常动作指令，优先执行并返回结构化结果
-        if allow_actions and not source_id and not mock_llm and self.router.root_dir is None:
-            act = self._try_direct_action(query, offline=is_offline)
+        if allow_actions and not mock_llm and self.router.root_dir is None:
+            # 数据源筛选不影响明确的本地待办指令。其他动作仍受检索范围限制。
+            act = self._try_todo(query.strip()) if any(scope) else self._try_direct_action(query, offline=is_offline)
             if act is not None:
                 log_path = self.router.logger.write(trace)
                 return {
@@ -468,7 +498,8 @@ class JarvisOrchestrator:
         # 若为追问上一轮概要的某一点（如“第2点详细讲讲”），自动拼接上一轮问题做检索，避免检索词太短漏查
         retrieval_query = query
         prev_ctx_block = ""
-        if is_expand and previous:
+        follow_up = previous is not None and self._refers_to_previous(query)
+        if follow_up:
             prev_q = str(previous.get("query") or "")
             prev_a = str(previous.get("answer") or "")
             if prev_q and len(query) <= 30:
@@ -511,16 +542,19 @@ class JarvisOrchestrator:
         if strong_evidence:
             evidence = strong_evidence
         # 若追问某一点时本轮检索未命中但上一轮已有已核验原书证据，复用上一轮证据做深度展开
-        if not evidence and is_expand and previous and previous.get("evidence"):
+        if not evidence and follow_up and previous.get("evidence"):
             evidence = list(previous["evidence"])
 
         # 若没有任何命中，或最高相关分过低（明显属于库外问题），则自动联网检索公开网页作为补充
         top_score = float(evidence[0].get("rerank_score", 0.0)) if evidence else 0.0
+        text_provider = os.getenv("JARVIS_TEXT_PROVIDER", "gemini").strip().lower()
+        custom_url = os.getenv("CUSTOM_OPENAI_BASE_URL", "").strip()
+        local_custom = text_provider == "custom" and (not custom_url or _is_loopback_url(custom_url))
         auto_web_fallback = os.getenv("JARVIS_AUTO_WEB_FALLBACK", "true").lower() in ("1", "true", "yes")
         used_web_fallback = False
         web_results: list[dict[str, str]] = []
         web_evidence_for_llm: list[dict[str, Any]] = []
-        if (not evidence or top_score < 0.28) and allow_web_fallback and auto_web_fallback and not (is_offline or mock_llm or scoped):
+        if (not evidence or top_score < 0.28) and allow_web_fallback and auto_web_fallback and not (is_offline or mock_llm or scoped or local_custom):
             web_res = self.actions.search_web(redact_pii(retrieval_query, enabled=redact), open_in_browser=False, max_results=5)
             web_results = list(web_res.get("results") or [])
             if web_results:
@@ -557,21 +591,22 @@ class JarvisOrchestrator:
         api_key = raw_api_key if is_valid_api_key(raw_api_key) else ""
         raw_or_key = os.getenv("OPENROUTER_API_KEY", "").strip()
         or_key = raw_or_key if is_valid_api_key(raw_or_key) else ""
-        custom_url = os.getenv("CUSTOM_OPENAI_BASE_URL", "").strip()
         raw_custom_key = os.getenv("CUSTOM_OPENAI_API_KEY", "").strip()
         custom_key = raw_custom_key if is_valid_api_key(raw_custom_key) else ""
-        text_provider = os.getenv("JARVIS_TEXT_PROVIDER", "gemini").strip().lower()
 
         provider_warning = ""
         if text_provider == "openrouter" and not or_key:
             provider_warning = "（提示：当前选中的 OpenRouter 通道尚未填写有效 API Key，已临时回退至可用通道或本地回源结果）\n"
         elif text_provider == "custom" and not custom_url:
-            provider_warning = "（提示：当前选中的自定义接口尚未填写 Base URL，已临时回退至可用通道或本地回源结果）\n"
+            provider_warning = "（提示：当前选中的自定义接口尚未填写 Base URL，仅显示本地检索结果）\n"
         use_openrouter = (text_provider == "openrouter" and bool(or_key))
         use_magpie = (text_provider == "magpie")
         use_custom = (text_provider == "custom" and bool(custom_url))
         effective_mock = mock_llm or (
-            not is_offline and not api_key and not use_openrouter and not use_magpie and not use_custom
+            not is_offline and (
+                (text_provider == "custom" and not custom_url)
+                or (not api_key and not use_openrouter and not use_magpie and not use_custom)
+            )
         )
 
         if effective_mock:
@@ -611,7 +646,7 @@ class JarvisOrchestrator:
                 if self._last_turn and self._last_turn.get("scope") != scope:
                     self._recent_turns.clear()
                 self._last_turn = {
-                    "query": previous["query"] if is_expand and previous else query,
+                    "query": previous["query"] if follow_up else query,
                     "answer": answer_text,
                     "evidence": evidence,
                     "mode": effective_mode,
@@ -742,18 +777,20 @@ class JarvisOrchestrator:
         api_key = raw_api_key if is_valid_api_key(raw_api_key) else ""
         raw_or_key = os.getenv("OPENROUTER_API_KEY", "").strip()
         or_key = raw_or_key if is_valid_api_key(raw_or_key) else ""
-        custom_url = os.getenv("CUSTOM_OPENAI_BASE_URL", "").strip()
         raw_custom_key = os.getenv("CUSTOM_OPENAI_API_KEY", "").strip()
         custom_key = raw_custom_key if is_valid_api_key(raw_custom_key) else ""
         text_provider = os.getenv("JARVIS_TEXT_PROVIDER", "gemini").strip().lower()
 
+        custom_url = os.getenv("CUSTOM_OPENAI_BASE_URL", "").strip()
         local_only = offline or self.offline_mode
         if not local_only:
             prompt = redact_pii(prompt, enabled=self.router.redact_enabled)
         try:
             if local_only:
                 raw = self._call_ollama_gemma4(prompt, "", [])
-            elif text_provider == "custom" and custom_url:
+            elif text_provider == "custom":
+                if not custom_url:
+                    return {"ok": False, "error": "请先填写自定义接口地址。"}
                 raw = self._call_custom_openai_api(prompt, "", [], custom_url, custom_key)
             elif text_provider == "magpie":
                 raw = self._call_magpie_api(prompt, "", [])
@@ -815,6 +852,7 @@ class JarvisOrchestrator:
         """通用 OpenAI 兼容接口（支持 DeepSeek / 火山豆包 / 通义千问 / 硅基流动 / 本地 Ollama 等）。"""
         import httpx
 
+        local_endpoint = _is_loopback_url(base_url)
         url = base_url.rstrip("/")
         if not url.endswith("/chat/completions"):
             url = f"{url}/chat/completions"
@@ -834,7 +872,7 @@ class JarvisOrchestrator:
             ],
         }
         try:
-            resp = httpx.post(url, headers=headers, json=payload, timeout=60.0)
+            resp = httpx.post(url, headers=headers, json=payload, timeout=60.0, trust_env=not local_endpoint)
             resp.raise_for_status()
             data = resp.json()
             choices = data.get("choices") or []
@@ -853,7 +891,7 @@ class JarvisOrchestrator:
             if text:
                 return text
         except Exception as exc:
-            if os.getenv("GEMINI_API_KEY", "").strip():
+            if not local_endpoint and is_valid_api_key(os.getenv("GEMINI_API_KEY")):
                 try:
                     return self._call_gemini_api(query, hot_ctx, evidence, False)
                 except Exception:

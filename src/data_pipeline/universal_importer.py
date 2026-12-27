@@ -453,8 +453,8 @@ def import_single_bytes(
     """直接导入单个上传文件的字节流（供桌面端文件选择器调用）。"""
     settings = load_settings(PROJECT_ROOT)
     sources = load_sources(PROJECT_ROOT)
-    if source_id not in sources:
-        raise ValueError(f"未知数据源：{source_id}")
+    if not sources.get(source_id, {}).get("enabled"):
+        raise ValueError(f"数据源不可用：{source_id}")
 
     records = parse_any_bytes(filename, raw_bytes, source_id=source_id)
     if not records:
@@ -495,6 +495,11 @@ def import_directory_to_source(
     if not folder.exists() or not folder.is_dir():
         return {"ok": False, "error": f"目录不存在：{directory}"}
 
+    settings = load_settings(PROJECT_ROOT)
+    sources = load_sources(PROJECT_ROOT)
+    if not sources.get(source_id, {}).get("enabled"):
+        return {"ok": False, "error": f"数据源不可用：{source_id}"}
+
     # 自动识别 wechat-chat-export 导出根目录（避免重复导入 txt/md/json 三份并自动分流私聊与群聊）
     if (folder / "all_chats_index.json").exists():
         return import_wechat_chat_export_root(
@@ -503,11 +508,6 @@ def import_directory_to_source(
             force=force,
             rebalance=rebalance,
         )
-
-    settings = load_settings(PROJECT_ROOT)
-    sources = load_sources(PROJECT_ROOT)
-    if source_id not in sources:
-        return {"ok": False, "error": f"未知数据源：{source_id}"}
 
     raw_root = resolve_path(settings["paths"]["raw_readonly_dir"], PROJECT_ROOT)
     target_dir = raw_root / sources[source_id]["relative_dir"]
@@ -589,7 +589,7 @@ def import_directory_to_source(
     }
 
 
-def scan_all_inboxes(mock_models: bool = True, force: bool = False) -> dict[str, Any]:
+def scan_all_inboxes(mock_models: bool = True, force: bool = False, *, rebalance: bool = True) -> dict[str, Any]:
     """一次性扫描 `资料待导入/` 全部 5 个分类子目录 + `微信待导入/`，统一重建索引。"""
     ensure_inbox_structure()
     WECHAT_INBOX_DIR.mkdir(parents=True, exist_ok=True)
@@ -606,7 +606,10 @@ def scan_all_inboxes(mock_models: bool = True, force: bool = False) -> dict[str,
     all_errors: list[str] = []
     per_folder: list[dict[str, Any]] = []
 
+    sources = load_sources(PROJECT_ROOT)
     for folder, sid in targets:
+        if not sources.get(sid, {}).get("enabled"):
+            continue
         res = import_directory_to_source(
             folder,
             source_id=sid,
@@ -630,7 +633,7 @@ def scan_all_inboxes(mock_models: bool = True, force: bool = False) -> dict[str,
                 }
             )
 
-    stats = run_rebalance(mock_models=mock_models) if total_imported > 0 else None
+    stats = run_rebalance(mock_models=mock_models) if rebalance and total_imported > 0 else None
     return {
         "ok": True,
         "inbox_root": str(UNIVERSAL_INBOX_DIR),

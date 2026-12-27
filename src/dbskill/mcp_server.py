@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from contextlib import closing
+from datetime import datetime
+import re
 import json
 import os
 import sqlite3
@@ -28,10 +30,13 @@ def _normalize_opt_date(raw: str | None, end_of_day: bool = False) -> str | None
     s = (raw or "").strip()
     if not s:
         return None
-    if end_of_day and len(s) <= 10 and ":" not in s:
-        s = f"{s} 23:59:59"
     try:
         iso_str, _ = normalize_timestamp(s)
+        # 只给日历日期补齐当天末尾，保留明确时分秒和 Unix 时间戳的精度。
+        if end_of_day and re.fullmatch(r"\d{4}(?:[-/年]\d{1,2}[-/月]\d{1,2}日?|\d{4})", s):
+            return datetime.fromisoformat(iso_str).replace(
+                hour=23, minute=59, second=59, microsecond=999999,
+            ).isoformat()
         return iso_str
     except ValueError:
         return None
@@ -203,8 +208,10 @@ class DBSkillRouter:
         norm_from = _normalize_opt_date(date_from, end_of_day=False)
         norm_to = _normalize_opt_date(date_to, end_of_day=True)
 
+        cutoffs: dict[str, str] = {}
         for sid in active_sids:
             cutoff = _normalize_opt_date(self.sources[sid]["cutoff_time"]) or self.sources[sid]["cutoff_time"]
+            cutoffs[sid] = cutoff
             if norm_from and norm_from < cutoff and trace:
                 trace.add_audit("cutoff_clamped", {"source_id": sid, "requested": date_from, "cutoff": cutoff})
             if trace:
@@ -229,17 +236,16 @@ class DBSkillRouter:
             kept: list[dict[str, Any]] = []
             for item in items:
                 sid = str(item.get("source_type") or "")
-                cfg = self.sources.get(sid)
-                if not cfg:
+                if sid not in cutoffs:
                     continue
-                cutoff = str(cfg.get("cutoff_time") or "")
+                cutoff = cutoffs[sid]
                 ts_end = str(item.get("timestamp_end") or "")
                 if cutoff and ts_end and ts_end < cutoff:
                     continue
                 kept.append(item)
             return kept
 
-        min_cutoff_zh = min((self.sources[s]["cutoff_time"] for s in zh_sids), default=None)
+        min_cutoff_zh = min((cutoffs[s] for s in zh_sids), default=None)
         eff_from_zh = max(filter(None, [norm_from, min_cutoff_zh]), default=None)
         zh_pool_k = max(36, per_source_candidates * 3)
         en_pool_k = max(16, per_source_candidates * 2)
@@ -275,7 +281,7 @@ class DBSkillRouter:
                     ))
                 )
             if has_books:
-                b_cutoff = self.sources["books"]["cutoff_time"]
+                b_cutoff = cutoffs["books"]
                 b_from = max(filter(None, [norm_from, b_cutoff]), default=None)
                 futs.append(
                     ("fts", pool_exec.submit(
@@ -328,7 +334,10 @@ class DBSkillRouter:
         verified_out: list[dict[str, Any]] = []
         existing_ids = {c["chunk_id"] for c in trace.retrieved_chunks} if trace else set()
         for cand in reranked:
-            vh = self.verifier.verify_hit(cand)
+            vh = self.verifier.verify_hit(
+                cand, cutoff_time=cutoffs[cand["source_type"]],
+                date_from=norm_from, date_to=norm_to, speaker=speaker,
+            )
             if vh is None:
                 if trace:
                     trace.add_audit("verify_failed", {"chunk_id": cand.get("chunk_id"), "source_path": cand.get("source_path")})

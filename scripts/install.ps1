@@ -7,7 +7,7 @@ Set-Location $ProjectRoot
 
 Write-Host ""
 Write-Host "=====================================================" -ForegroundColor Cyan
-Write-Host "   小螺号-贾维斯 语音小助手 v2.0.22 · 一键安装向导" -ForegroundColor Cyan
+Write-Host "   小螺号-贾维斯 语音小助手 v2.0.23 · 一键安装向导" -ForegroundColor Cyan
 Write-Host "=====================================================" -ForegroundColor Cyan
 Write-Host "安装目录：$ProjectRoot" -ForegroundColor DarkGray
 Write-Host ""

@@ -200,6 +200,11 @@ def auto_extract_memory_from_turn(user_text: str, assistant_text: str = "") -> l
     seen_norms: set[str] = set()
     for label, pattern in _MEMORY_TRIGGER_PATTERNS:
         for m in pattern.finditer(raw):
+            if label in ("称呼", "明确记住") and re.search(
+                r"(?:不要|不用|别|不许|不能|不准|禁止|无需|不想让你|不)(?:再|继续|给我|去|总是)*\s*$",
+                raw[:m.start()],
+            ):
+                continue
             captured = m.group(1).strip(" ，。！？；:,.!?")
             if label == "称呼":
                 if len(captured) < 1 or captured in ("什么", "啥", "谁", "名字"):

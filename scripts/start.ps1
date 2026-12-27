@@ -13,36 +13,45 @@ if (-not (Test-Path $VenvPy)) {
     exit 1
 }
 
-# 若服务已在运行，直接打开浏览器即可
-try {
-    $null = Invoke-RestMethod -Uri "http://127.0.0.1:8765/api/health" -TimeoutSec 2
-    Write-Host "检测到服务已在运行，正在打开界面..." -ForegroundColor Green
-    Start-Process $Url
-    exit 0
-} catch {}
-
-Write-Host "正在启动 小螺号-贾维斯 语音小助手 ($Url) ..." -ForegroundColor Cyan
-$proc = Start-Process -FilePath $VenvPy -ArgumentList "-m", "src.gui.app", "--host", "127.0.0.1", "--port", "8765" -WorkingDirectory $ProjectRoot -WindowStyle Hidden -PassThru
-
-$ready = $false
-for ($i = 0; $i -lt 30; $i++) {
-    Start-Sleep -Milliseconds 500
-    if ($proc.HasExited) {
-        Write-Host "服务启动失败（进程已退出，退出码 $($proc.ExitCode)）。" -ForegroundColor Red
-        Read-Host "按回车键退出"
-        exit 1
-    }
+function Get-JarvisServiceState {
+    param([string]$BaseUrl)
+    $base = $BaseUrl.TrimEnd('/')
+    $port = ([uri]$base).Port
     try {
-        $null = Invoke-RestMethod -Uri "http://127.0.0.1:8765/api/health" -TimeoutSec 2
-        $ready = $true
-        break
-    } catch {}
+        $listeners = [System.Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners()
+        $bound = $listeners | Where-Object { $_.Port -eq $port -and $_.Address.ToString() -in @('127.0.0.1', '0.0.0.0', '::') }
+        if (-not $bound) { return 'Stopped' }
+        $health = Invoke-RestMethod -UseBasicParsing -Uri "$base/api/health" -TimeoutSec 2 -MaximumRedirection 0 -ErrorAction Stop
+        if ($health.service -eq 'jarvis' -and $health.ok -eq $true) { return 'Ready' }
+    } catch {
+        # 旧后台没有健康接口。只读静态首页标记，避免调用包含个人数据的状态接口。
+        if ($_.Exception.Response -and [int]$_.Exception.Response.StatusCode -eq 404) {
+            try {
+                $page = Invoke-WebRequest -UseBasicParsing -Uri "$base/" -TimeoutSec 2 -MaximumRedirection 0 -ErrorAction Stop
+                if ($page.Content -match 'id="chatInput"' -and $page.Content -match 'id="voiceToggleBtn"' -and $page.Content -match 'id="mainStage"') {
+                    return 'Legacy'
+                }
+            } catch {}
+        }
+    }
+    return 'Occupied'
 }
 
-if ($ready) {
-    Write-Host "服务已就绪，正在自动打开浏览器..." -ForegroundColor Green
-    Start-Process $Url
-} else {
-    Write-Host "启动等待超时，请手动访问 $Url 查看状态。" -ForegroundColor Yellow
-    Start-Process $Url
+$serviceState = Get-JarvisServiceState $Url
+if ($serviceState -eq 'Stopped') {
+    $proc = Start-Process -FilePath $VenvPy -ArgumentList '-m', 'src.gui.app', '--host', '127.0.0.1', '--port', '8765' -WorkingDirectory $ProjectRoot -WindowStyle Hidden -PassThru
+    for ($i = 0; $i -lt 30; $i++) {
+        Start-Sleep -Milliseconds 500
+        $serviceState = Get-JarvisServiceState $Url
+        if ($serviceState -in @('Ready', 'Legacy') -or $proc.HasExited) { break }
+    }
 }
+if ($serviceState -eq 'Legacy') {
+    Write-Host "检测到旧版后台，将打开现有服务。结束对话和录屏后请重启后台，使更新生效。" -ForegroundColor Yellow
+} elseif ($serviceState -ne 'Ready') {
+    Write-Host "后台尚未就绪，或 8765 端口被其他程序占用。请稍后重试或检查端口。" -ForegroundColor Red
+    Read-Host "按回车键退出"
+    exit 1
+}
+Write-Host "正在打开贾维斯界面..." -ForegroundColor Green
+Start-Process $Url

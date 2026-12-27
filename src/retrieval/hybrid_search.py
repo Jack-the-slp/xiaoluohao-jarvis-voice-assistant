@@ -103,7 +103,9 @@ class HybridSearchEngine:
         t2 = time.perf_counter()
         verified_hits: list[VerifiedHit] = []
         for cand in reranked:
-            vh = self.verifier.verify_hit(cand)
+            vh = self.verifier.verify_hit(
+                cand, cutoff_time=cutoff_time, date_from=date_from, date_to=date_to, speaker=speaker,
+            )
             if vh is not None:
                 verified_hits.append(vh)
             elif trace:

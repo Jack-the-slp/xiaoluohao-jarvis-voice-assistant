@@ -55,6 +55,64 @@ class RegressionTests(unittest.TestCase):
         self.assertEqual(other["citations"], [])
         self.actions.search_web.assert_not_called()
 
+    def test_new_detail_topic_does_not_reuse_previous_citations(self):
+        for mode in ("summary", "detail"):
+            os.environ["JARVIS_REPLY_MODE"] = mode
+            self.router.search_source.side_effect = [
+                {"hits": [{"citation": "a:1", "text": "种植记录", "rerank_score": 0.9}]},
+                {"hits": []}, {"hits": []},
+            ]
+            self.engine.answer("苹果怎么种", source_id="a")
+            self.assertEqual(self.engine.answer("第 2 点详细讲讲", source_id="a")["citations"], ["a:1"])
+            question = "详细讲讲海洋洋流"
+            self.assertEqual(self.engine.answer(question, source_id="a")["citations"], [])
+            self.assertEqual(self.router.search_source.call_args.kwargs["query"], question)
+            self.assertEqual(self.engine.conversation_snapshot()[1]["query"], question)
+
+    def test_scoped_todo_and_readonly_queries(self):
+        self.actions.add_todo.return_value = {"ok": True, "message": "已记录"}
+        with patch.object(self.router, "root_dir", None), patch.object(self.engine, "_refresh_env"):
+            result = self.engine.answer("帮我记一个待办：复查表格", source_id="a")
+            self.assertEqual(result["action_kind"], "todo")
+            self.router.search_source.assert_not_called()
+            self.engine.answer("添加待办功能怎么用？", source_id="a")
+            self.engine.answer("添加待办：只读", source_id="a", allow_actions=False)
+            self.engine.answer("记住：这是书里的内容", source_id="a")
+            self.engine.answer("搜索网页：示例", source_id="a")
+        self.actions.add_todo.assert_called_once_with("复查表格")
+        self.actions.search_web.assert_not_called()
+        self.assertFalse((self.root / ".env").exists())
+
+    def test_local_custom_failure_does_not_go_online(self):
+        os.environ.update(JARVIS_TEXT_PROVIDER="custom", GEMINI_API_KEY="unit-test")
+        with patch("httpx.post", side_effect=RuntimeError("模拟服务不可用")) as post, \
+             patch.object(self.engine, "_call_gemini_api") as cloud:
+            for host in ("127.0.0.1", "[::1]", "localhost"):
+                os.environ["CUSTOM_OPENAI_BASE_URL"] = f"http://{host}:11434/v1"
+                with self.assertRaisesRegex(RuntimeError, "模拟服务不可用"):
+                    self.engine.answer("没有本地命中")
+                self.assertFalse(post.call_args.kwargs["trust_env"])
+                self.assertFalse(self.engine.generate_html_page("测试", "示例", open_in_browser=False)["ok"])
+            self.router.search_multi_sources.return_value = [
+                {"citation": "a:1", "text": "本地原文样例", "rerank_score": 0.9}
+            ]
+            self.assertIn("本地原文样例", self.engine.answer("样例")["answer"])
+            os.environ["CUSTOM_OPENAI_BASE_URL"] = ""
+            self.assertIn("本地原文样例", self.engine.answer("样例")["answer"])
+        cloud.assert_not_called()
+        self.actions.search_web.assert_not_called()
+
+    def test_negated_name_and_memory_rejection(self):
+        from src.common.memory_store import auto_extract_memory_from_turn
+        with patch("src.common.memory_store.append_memory_fact", return_value={"ok": True}) as save:
+            auto_extract_memory_from_turn("以后不要叫我小蓝")
+            auto_extract_memory_from_turn("不要记住这条示范内容")
+            save.assert_not_called()
+            auto_extract_memory_from_turn("以后叫我小蓝吧")
+            self.assertEqual(save.call_count, 1)
+        with patch("src.orchestrator.engine.append_memory_fact", return_value={"ok": False, "error": "已拦截"}):
+            self.assertEqual(self.engine._try_direct_action("记住：虚构数据")["answer"], "已拦截")
+
     def test_clear_while_retrieving_does_not_restore_history(self):
         def clear_in_flight(**kwargs):
             self.engine.clear_conversation_memory()

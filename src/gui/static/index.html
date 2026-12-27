@@ -1346,7 +1346,7 @@
     .modal-header h3 { font-size: 16.5px; font-weight: 700; }
 
     .field { display: flex; flex-direction: column; gap: 6px; flex-shrink: 0; }
-    #settingsModal .modal > *, #settingsModal .modal .field { flex-shrink: 0; }
+    #settingsModal .modal > *, #importModal .modal > *, #settingsModal .modal .field { flex-shrink: 0; }
     #settingsModal .modal .select, .select { min-height: 38px; }
     .field label { font-size: 12.5px; color: var(--text-dim); font-weight: 500; }
     .field textarea {
@@ -1855,6 +1855,7 @@
         <h3 id="settingsModalTitle">⚙ 助手设置</h3>
         <button class="btn btn-sm" onclick="closeModal('settingsModal')">关闭</button>
       </div>
+      <div class="field-hint" id="offlineHint" hidden></div>
       <div class="field" style="background:var(--surface-2);border:1px solid var(--border);border-radius:12px;padding:11px 12px;gap:10px;">
         <div class="field">
           <label>助手名字（随时自由改名，也可以直接语音对它说「以后你叫 XX」）</label>
@@ -1911,6 +1912,8 @@
           <label>API Key（仅存本地 .env；本地 Ollama 可留空）</label>
           <input class="input" id="setCustomApiKey" type="password" placeholder="粘贴对应平台 API Key；已配置时留空则保持不变" />
           <div class="field-hint" id="customKeyHint">当前状态：未配置</div>
+          <label hidden><input type="checkbox" id="clearCustomKey" /> 保存时清除原自定义接口密钥</label>
+          <div class="field-hint">使用 127.0.0.1 或 localhost 的本机接口时，文字问答不自动联网搜索，接口故障时也不会改用 Gemini。</div>
         </div>
       </div>
       <div class="field" id="magpieFields" style="display:none;background:var(--surface-2);border:1px solid var(--border);border-radius:12px;padding:11px 12px;gap:10px;">
@@ -1926,6 +1929,7 @@
         <div class="field">
           <label>Magpie API Key（本机默认免填）</label>
           <input class="input" id="setMagpieKey" type="password" placeholder="本机 Magpie 无需填写；如有鉴权再填" />
+          <label hidden><input type="checkbox" id="clearMagpieKey" /> 保存时清除原 Magpie 密钥</label>
         </div>
       </div>
       <div class="field" id="openrouterFields" style="display:none;background:var(--surface-2);border:1px solid var(--border);border-radius:12px;padding:11px 12px;gap:10px;">
@@ -2063,7 +2067,8 @@
       </div>
       <div class="modal-footer">
         <button class="btn" onclick="closeModal('settingsModal')">取消</button>
-        <button class="btn btn-primary" onclick="saveSettings()">保存设置</button>
+        <span id="settingsError" role="alert" style="color:var(--red);font-size:13px;min-width:0"></span>
+        <button id="saveSettingsBtn" class="btn btn-primary" onclick="saveSettings()">保存设置</button>
       </div>
     </div>
   </div>
@@ -2075,6 +2080,7 @@
         <h3>📥 导入个人资料并切分 Chunk 入库</h3>
         <button class="btn btn-sm" onclick="closeModal('importModal')">关闭</button>
       </div>
+      <div id="importError" role="alert" style="color:var(--red);font-size:13px;overflow-wrap:anywhere" hidden></div>
       <div style="background:var(--accent-soft);border:1px solid var(--border-strong);border-radius:12px;padding:12px 14px;display:flex;flex-direction:column;gap:8px;">
         <div style="font-size:13px;font-weight:700;color:var(--accent-text);">📂 方式一：分类文件夹批量导入（推荐）</div>
         <div style="font-size:12px;color:var(--text-dim);">把微信/群聊、HTML/Word/PDF、ChatGPT 导出包放进「资料待导入」对应子目录，点扫描自动增量切块（不改动原件）。</div>
@@ -2952,13 +2958,24 @@
     drawVisualizer();
 
     // ---------------- 状态渲染 ----------------
+    function isOffline() {
+      return appState.status?.privacy_mode === 'offline';
+    }
+
     function applyStatus(status) {
+      if (status.version && !('offline_model' in status) && !appState.warnedOldBackend) {
+        appState.warnedOldBackend = true;
+        appendMessage('system', '后台仍在运行旧版代码。请在结束对话和录屏后重启后台，再使用本地更新。');
+      }
       appState.status = status;
       appState.voiceState = status.voice_state || 'idle';
 
       const keyBadge = $('apiKeyBadge');
       const provider = status.text_provider || 'gemini';
-      if (provider === 'magpie') {
+      if (isOffline()) {
+        keyBadge.textContent = '离线 · Ollama';
+        keyBadge.className = 'badge ok clickable';
+      } else if (provider === 'magpie') {
         keyBadge.textContent = `文字: Magpie(${status.magpie_model || '3425'}) ▾`;
         keyBadge.className = 'badge ok clickable';
       } else if (provider === 'openrouter') {
@@ -2984,7 +3001,10 @@
       if (voiceBadge) {
         const te = status.tts_engines || {};
         const ttsEng = status.tts_engine || 'kokoro';
-        if (ttsEng === 'cosyvoice2') {
+        if (isOffline()) {
+          voiceBadge.textContent = '实时语音已停用';
+          voiceBadge.className = 'badge clickable';
+        } else if (ttsEng === 'cosyvoice2') {
           voiceBadge.textContent = '声音: CosyVoice2 ▾';
           voiceBadge.className = te.cosyvoice2 && te.cosyvoice2.installed === false ? 'badge warn clickable' : 'badge ok clickable';
         } else if (ttsEng === 'windows') {
@@ -3010,8 +3030,11 @@
         }
       }
 
+      keyBadge.title = isOffline() ? '查看本机离线设置' : '切换文字推理通道与模型';
+      voiceBadge.title = isOffline() ? '离线模式下已停用云端语音' : '切换语音模型与音色';
       const hmBtn = $('headsetModeBtn');
       if (hmBtn) {
+        hmBtn.disabled = isOffline();
         hmBtn.textContent = status.headset_mode ? '🎧 耳机随时打断' : '🔊 外放可插话';
         hmBtn.title = status.headset_mode
           ? '耳机模式：全双工高灵敏语音打断，轻声开口即瞬断'
@@ -3237,7 +3260,7 @@
       const memTitle = $('memoryModalTitle');
       if (memTitle) memTitle.textContent = `🧠 ${cleanName} 长期个人记忆档案`;
       const chatInp = $('chatInput');
-      if (chatInp) chatInp.placeholder = `问知识库、查微信记录、搜网页、记待办，或让 ${cleanName} 盘点文件夹...`;
+      if (chatInp) chatInp.placeholder = isOffline() ? '离线提问、查询本地知识库或记待办…' : `问知识库、查微信记录、搜网页、记待办，或让 ${cleanName} 盘点文件夹...`;
       const bm = $('brandMark');
       if (bm) {
         bm.className = `brand-mark avatar-${cleanAv}`;
@@ -3373,13 +3396,16 @@
         thinking: ['检索处理中', `${nm} · 正在查知识库与思考`, '正在从本地私有知识库核验原文出处'],
         speaking: [`${nm} 播报中`, `${nm} · 正在回答你`, '播报完毕自动继续听你下一句，也可随时点「打断」'],
       };
+      const offline = isOffline() && state === 'idle';
+      if (offline) map.idle = ['离线模式', '离线模式 · 本地文字问答', '使用本机 Ollama，实时语音和联网搜索已停用'];
+      btn.disabled = offline;
       const [label, badgeText, desc] = map[state] || ['语音待机', `${nm} · 待机中`, ''];
       txt.textContent = label;
       if (badgeLbl) badgeLbl.textContent = detail || badgeText;
       heroTitle.textContent = detail || desc;
 
       if (state === 'idle') {
-        btn.textContent = '🎙 开始语音对话';
+        btn.textContent = offline ? '离线模式 · 语音已停用' : '🎙 开始语音对话';
         btn.className = 'btn btn-primary';
         barge.style.display = 'none';
         if (commitBtn) commitBtn.style.display = 'none';
@@ -3766,16 +3792,24 @@
 
     // ---------------- 语音控制 ----------------
     async function toggleVoice() {
-      if (appState.voiceState === 'idle') {
-        const resp = await fetch('/api/voice/start', { method: 'POST' });
+      if (appState.voicePending || (isOffline() && appState.voiceState === 'idle')) return;
+      const starting = appState.voiceState === 'idle';
+      appState.voicePending = true;
+      try {
+        const resp = await fetch(starting ? '/api/voice/start' : '/api/voice/stop', { method: 'POST' });
         const data = await resp.json();
         if (!data.ok) {
-          appendMessage('system', data.error || '无法启动语音对话');
+          appendMessage('system', data.error || '语音操作失败');
           if (data.need_api_key) openSettingsModal();
-        } else updateVoiceUI('connecting');
-      } else {
-        await fetch('/api/voice/stop', { method: 'POST' });
-        updateVoiceUI('idle');
+        } else if (!starting) {
+          updateVoiceUI('idle');
+        } else if (appState.voiceState === 'idle') {
+          updateVoiceUI(data.state || 'connecting');
+        }
+      } catch (_) {
+        appendMessage('system', '语音操作失败，请检查本地服务是否正在运行。');
+      } finally {
+        appState.voicePending = false;
       }
     }
 
@@ -3851,6 +3885,7 @@
 
     // ---------------- 对话与动作 ----------------
     function sendQuickWithSource(text, sourceId) {
+      if ($('sendBtn').disabled) return;
       appState.selectedSource = sourceId || '';
       $('sourceFilter').value = appState.selectedSource;
       if (appState.status) renderSources(appState.status.sources || [], appState.status.total_chunks || 0);
@@ -3859,6 +3894,7 @@
     }
 
     async function sendChat() {
+      if ($('sendBtn').disabled) return;
       const input = $('chatInput');
       const query = input.value.trim();
       if (!query) return;
@@ -3876,6 +3912,7 @@
         });
         const data = await resp.json();
         if (!data.ok) {
+          if (!input.value) input.value = query;
           appendMessage('system', data.error || '请求失败');
         } else {
           if (data.discarded) return;
@@ -3897,10 +3934,11 @@
           }
         }
       } catch (err) {
+        if (!input.value) input.value = query;
         appendMessage('system', `网络异常：${err.message}`);
       } finally {
         sendBtn.disabled = false;
-        input.focus();
+        if (document.activeElement === document.body) input.focus();
       }
     }
 
@@ -4014,6 +4052,7 @@
     function closeModal(id) { $(id).classList.remove('open'); }
 
     async function loadModelDropdowns(forceRefresh = false) {
+      if (isOffline()) return;
       const st = appState.status || {};
       const voiceSel = $('setVoiceModel');
       const textSel = $('setReasoningModel');
@@ -4059,7 +4098,7 @@
     }
 
     function syncProviderFields() {
-      const val = $('setTextProvider').value;
+      const val = isOffline() ? '' : $('setTextProvider').value;
       const orBox = $('openrouterFields');
       const mpBox = $('magpieFields');
       const cuBox = $('customOpenAiFields');
@@ -4079,6 +4118,7 @@
       };
       const p = presets[preset];
       if (!p) return;
+      if ($('setCustomBaseUrl').value !== p.url) $('setCustomApiKey').value = '';
       $('setCustomBaseUrl').value = p.url;
       $('setCustomModel').value = p.model;
     }
@@ -4087,6 +4127,7 @@
       if (custom) custom.style.display = $('setOpenRouterModel').value === '__custom__' ? 'block' : 'none';
     }
 
+    let deviceRequest = 0;
     async function openSettingsModal() {
       const st = appState.status || {};
       $('setAssistantName').value = st.assistant_name || appState.assistantName || '小螺号-贾维斯';
@@ -4094,6 +4135,9 @@
       $('avPreviewFemale').innerHTML = buildAvatarHtml('female', 'pf', false);
       $('avPreviewIronman').innerHTML = buildAvatarHtml('ironman', 'pi', false);
       selectAvatarChoice(st.assistant_avatar || appState.assistantAvatar || 'male');
+      $('settingsError').textContent = '';
+      $('offlineHint').hidden = !isOffline();
+      $('offlineHint').textContent = `离线模式使用本机 Ollama（${st.offline_model || '本机模型'}）。联网和实时语音已停用。要恢复云端通道，请将 .env 中的 JARVIS_PRIVACY_MODE 改为 hybrid 并重启服务。`;
       $('setTextProvider').value = st.text_provider || 'gemini';
       $('setMagpieBaseUrl').value = st.magpie_base_url || 'http://127.0.0.1:3425/v1';
       $('setMagpieKey').value = '';
@@ -4101,6 +4145,10 @@
       $('setCustomBaseUrl').value = st.custom_base_url || 'https://api.deepseek.com/v1';
       $('setCustomModel').value = st.custom_model || 'deepseek-chat';
       $('setCustomApiKey').value = '';
+      for (const [id, hasKey] of [['clearCustomKey', st.has_custom_key], ['clearMagpieKey', st.has_magpie_key]]) {
+        $(id).checked = false;
+        $(id).parentElement.hidden = !hasKey;
+      }
       $('customKeyHint').textContent = st.has_custom_key
         ? `当前已保存自定义 Key（${st.custom_key_masked}），留空即可保持不变。`
         : '当前尚未配置 Key（若使用本地 Ollama 可留空）。';
@@ -4129,7 +4177,10 @@
       $('setVoiceModel').innerHTML = `<option value="${escapeHtml(st.voice_model || 'gemini-live-1')}">${escapeHtml(st.voice_model || 'gemini-live-1')}</option>`;
       $('setReasoningModel').innerHTML = `<option value="${escapeHtml(st.reasoning_model || 'gemini-3.5-flash-lite')}">${escapeHtml(st.reasoning_model || 'gemini-3.5-flash-lite')}</option>`;
       $('setRetrievalMode').value = st.retrieval_mode || 'fast';
-      $('setAutoWebFallback').checked = st.auto_web_fallback !== false;
+      $('setAutoWebFallback').checked = !isOffline() && st.auto_web_fallback !== false;
+      for (const id of ['setTextProvider', 'setVoiceModel', 'setApiKey', 'setGeminiVoice', 'setAutoWebFallback']) {
+        $(id).closest('.field').style.display = isOffline() ? 'none' : '';
+      }
       $('setAutoWatchInbox').checked = Boolean(st.auto_watch_inbox);
       $('setTtsEngine').value = st.tts_engine || 'kokoro';
       $('setKokoroVoice').value = st.kokoro_voice || 'auto';
@@ -4142,35 +4193,49 @@
       if (hintEl) hintEl.textContent = `本机模型状态：Kokoro v1.1-zh (${kOk}) · CosyVoice2-0.5B (${cOk})`;
       $('cosyPromptGender').value = (st.assistant_avatar === 'female') ? 'female' : 'male';
       syncCosyPromptStatus();
+      const request = ++deviceRequest;
+      const devices = [
+        [$('setInputDevice'), 'inputs', st.input_device, '系统默认麦克风', 'is_default_input'],
+        [$('setOutputDevice'), 'outputs', st.output_device, '系统默认扬声器', 'is_default_output'],
+      ];
+      for (const [select] of devices) {
+        select.disabled = true;
+        select.replaceChildren(new Option('正在读取设备…', ''));
+      }
       $('settingsModal').classList.add('open');
-
       loadModelDropdowns(false);
-
       try {
         const resp = await fetch('/api/devices');
         const data = await resp.json();
-        const inSel = $('setInputDevice');
-        const outSel = $('setOutputDevice');
-        inSel.innerHTML = '<option value="default">系统默认麦克风</option>';
-        outSel.innerHTML = '<option value="default">系统默认扬声器</option>';
-        (data.inputs || []).forEach((d) => {
-          const opt = document.createElement('option');
-          opt.value = d.index;
-          opt.textContent = `[${d.index}] ${d.name}` + (d.is_default_input ? ' (默认)' : '');
-          inSel.appendChild(opt);
-        });
-        (data.outputs || []).forEach((d) => {
-          const opt = document.createElement('option');
-          opt.value = d.index;
-          opt.textContent = `[${d.index}] ${d.name}` + (d.is_default_output ? ' (默认)' : '');
-          outSel.appendChild(opt);
-        });
-        inSel.value = st.input_device != null ? String(st.input_device) : 'default';
-        outSel.value = st.output_device != null ? String(st.output_device) : 'default';
-      } catch (_) {}
+        if (request !== deviceRequest) return;
+        if (!resp.ok || data.ok === false || !Array.isArray(data.inputs) || !Array.isArray(data.outputs)) {
+          throw new Error('devices');
+        }
+        for (const [select, key, current, label, defaultFlag] of devices) {
+          select.replaceChildren(new Option(label, 'default'));
+          for (const d of data[key]) {
+            select.add(new Option(`[${d.index}] ${d.name}${d[defaultFlag] ? ' (默认)' : ''}`, String(d.index)));
+          }
+          const selected = current == null ? 'default' : String(current);
+          if (![...select.options].some(o => o.value === selected)) {
+            select.add(new Option(`[${selected}] 暂未连接，保留原设置`, selected));
+          }
+          select.value = selected;
+          select.disabled = false;
+        }
+      } catch (_) {
+        if (request !== deviceRequest) return;
+        for (const [select] of devices) {
+          select.replaceChildren(new Option('设备读取失败，保留原设置', ''));
+          select.disabled = true;
+        }
+      }
     }
 
     async function saveSettings() {
+      const save = $('saveSettingsBtn');
+      if (save.disabled) return;
+      $('settingsError').textContent = '';
       const orSelVal = $('setOpenRouterModel').value;
       const orModel = orSelVal === '__custom__'
         ? $('setOpenRouterModelCustom').value.trim()
@@ -4197,21 +4262,51 @@
         kokoro_voice: $('setKokoroVoice').value,
         gemini_voice: $('setGeminiVoice').value,
         auto_speak_replies: $('setAutoSpeakReplies').checked,
-        input_device: $('setInputDevice').value,
-        output_device: $('setOutputDevice').value,
       };
-      const resp = await fetch('/api/settings', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-      const data = await resp.json();
-      if (data.ok) {
+      if (isOffline()) {
+        for (const key of Object.keys(payload)) {
+          if (!['assistant_name', 'assistant_avatar', 'retrieval_mode', 'auto_watch_inbox'].includes(key)) delete payload[key];
+        }
+      }
+      if (!isOffline()) {
+        const st = appState.status || {};
+        for (const [name, checkbox, label] of [['custom', 'clearCustomKey', '自定义接口'], ['magpie', 'clearMagpieKey', 'Magpie']]) {
+          const key = name + '_api_key';
+          const url = name + '_base_url';
+          const clear = $(checkbox).checked;
+          if (clear && payload[key]) {
+            $('settingsError').textContent = label + '不能同时填写新密钥和清除原密钥，请选择一项。';
+            return;
+          }
+          if (st['has_' + name + '_key'] && !clear && !payload[key] &&
+              (st[url] || '').replace(/\/+$/, '') !== payload[url].replace(/\/+$/, '')) {
+            $('settingsError').textContent = label + '地址已变更，请填写新密钥或勾选清除原密钥。';
+            return;
+          }
+          if (clear) payload['clear_' + key] = true;
+        }
+      }
+      if (!$('setInputDevice').disabled) payload.input_device = $('setInputDevice').value;
+      if (!$('setOutputDevice').disabled) payload.output_device = $('setOutputDevice').value;
+      save.disabled = true;
+      try {
+        const resp = await fetch('/api/settings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        const data = await resp.json();
+        if (!data.ok) {
+          $('settingsError').textContent = data.error || '未能保存设置。';
+          return;
+        }
         applyStatus(data.status);
         closeModal('settingsModal');
-        appendMessage('system', '设置已保存到本地 .env 并立即生效。');
-      } else {
-        appendMessage('system', data.error || '未能保存设置。');
+        appendMessage('system', data.voice_reconnected ? '设置已保存，正在重新连接语音。' : '设置已保存。');
+      } catch (_) {
+        $('settingsError').textContent = '未收到保存结果，请检查本地服务后重试。';
+      } finally {
+        save.disabled = false;
       }
     }
 
@@ -4389,7 +4484,35 @@
     }
 
     // ---------------- 导入弹窗 ----------------
-    function openImportModal() { $('importModal').classList.add('open'); }
+    function openImportModal() {
+      $('importError').hidden = true;
+      $('importModal').classList.add('open');
+    }
+
+    function showImportError(message) {
+      if (!$('importModal').classList.contains('open')) {
+        appendMessage('system', message);
+        return;
+      }
+      const error = $('importError');
+      error.textContent = message;
+      error.hidden = false;
+      error.scrollIntoView({ block: 'nearest' });
+    }
+
+    async function knowledgeRequest(path, options = {}) {
+      $('importError').hidden = true;
+      try {
+        const resp = await fetch('/api/knowledge/' + path, { method: 'POST', ...options });
+        const data = await resp.json();
+        if (resp.ok && data.ok) return data;
+        if (data.saved) closeModal('importModal');
+        showImportError(data.error || '未能完成操作。');
+      } catch (_) {
+        showImportError('未收到操作结果，请检查本地服务和入库状态，避免重复导入。');
+      }
+      return null;
+    }
 
     async function openUniversalInbox() {
       const resp = await fetch('/api/knowledge/inbox/open', { method: 'POST' });
@@ -4401,8 +4524,8 @@
       const btn = $('scanAllBtn');
       btn.disabled = true; btn.textContent = '正在扫描切块...';
       try {
-        const resp = await fetch('/api/knowledge/inbox/scan-all', { method: 'POST' });
-        const data = await resp.json();
+        const data = await knowledgeRequest('inbox/scan-all');
+        if (!data) return;
         if (data.status) applyStatus(data.status);
         closeModal('importModal');
         if (data.imported_files > 0) {
@@ -4418,17 +4541,15 @@
     async function uploadSingleFile() {
       const fileInput = $('uploadFile');
       const file = fileInput.files && fileInput.files[0];
-      if (!file) { appendMessage('system', '请先选择一个本地文件。'); return; }
+      if (!file) { showImportError('请先选择一个本地文件。'); return; }
       const btn = $('uploadFileBtn');
       btn.disabled = true; btn.textContent = '解析切块中...';
       try {
         const fd = new FormData();
         fd.append('file', file);
         fd.append('source_id', $('importSource').value || 'articles');
-        const resp = await fetch('/api/knowledge/upload', { method: 'POST', body: fd });
-        const data = await resp.json();
-        if (!data.ok) appendMessage('system', data.error || '文件导入失败');
-        else {
+        const data = await knowledgeRequest('upload', { body: fd });
+        if (data) {
           if (data.status) applyStatus(data.status);
           fileInput.value = '';
           closeModal('importModal');
@@ -4441,18 +4562,15 @@
 
     async function importLocalFolder() {
       const folder = $('importFolderPath').value.trim();
-      if (!folder) { appendMessage('system', '请先粘贴要导入的本机文件夹路径。'); return; }
+      if (!folder) { showImportError('请先粘贴要导入的本机文件夹路径。'); return; }
       const btn = $('importFolderBtn');
       btn.disabled = true; btn.textContent = '扫描建库中...';
       try {
-        const resp = await fetch('/api/knowledge/import-folder', {
-          method: 'POST',
+        const data = await knowledgeRequest('import-folder', {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ folder, source_id: $('importSource').value || 'articles' }),
         });
-        const data = await resp.json();
-        if (!data.ok) appendMessage('system', data.error || '目录导入失败');
-        else {
+        if (data) {
           if (data.status) applyStatus(data.status);
           closeModal('importModal');
           appendMessage('system', `目录扫描完成：新导入 ${data.imported_files} 个文件（${data.total_records} 段），当前总计 ${data.status.total_chunks.toLocaleString()} 段 Chunk！`);
@@ -4466,8 +4584,7 @@
       const btn = $('importSubmitBtn');
       btn.disabled = true; btn.textContent = '正在切块建库...';
       try {
-        const resp = await fetch('/api/knowledge/import', {
-          method: 'POST',
+        const data = await knowledgeRequest('import', {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             source_id: $('importSource').value,
@@ -4476,9 +4593,7 @@
             content: $('importContent').value,
           }),
         });
-        const data = await resp.json();
-        if (!data.ok) appendMessage('system', data.error || '导入失败');
-        else {
+        if (data) {
           applyStatus(data.status);
           $('importContent').value = '';
           $('importTitle').value = '';
@@ -4494,9 +4609,8 @@
       const btn = $('reindexBtn');
       btn.disabled = true; btn.textContent = '重建中...';
       try {
-        const resp = await fetch('/api/knowledge/reindex', { method: 'POST' });
-        const data = await resp.json();
-        if (data.ok) {
+        const data = await knowledgeRequest('reindex');
+        if (data) {
           applyStatus(data.status);
           appendMessage('system', `索引重建完成：共 ${data.rebalance_stats.indexed_chunks.toLocaleString()} 段 Chunk。`);
         }
@@ -4718,6 +4832,11 @@
     }
 
     function toggleQuickPopover(kind, anchorEl) {
+      if (isOffline() && kind !== 'persona') {
+        closeAllPopovers();
+        openSettingsModal();
+        return;
+      }
       const map = {
         text: $('textModelPopover'),
         voice: $('voiceChannelPopover'),
@@ -4776,9 +4895,11 @@
     });
 
     $('chatInput').addEventListener('keydown', (e) => {
+      if (e.isComposing || e.keyCode === 229 || e.repeat) return;
       if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendChat(); }
     });
     $('todoInput').addEventListener('keydown', (e) => {
+      if (e.isComposing || e.keyCode === 229 || e.repeat) return;
       if (e.key === 'Enter') { e.preventDefault(); addTodoFromInput(); }
     });
     $('sourceFilter').addEventListener('change', (e) => {

@@ -341,6 +341,7 @@ def import_wechat_folder(
     source_id: str = "wechat",
     mock_models: bool = True,
     force: bool = False,
+    *, rebalance: bool = True,
 ) -> dict[str, Any]:
     """扫描微信待导入目录，增量解析为 JSONL 写入 data/raw_readonly/<source_id>/ 并重建 Chunk 索引。"""
     inbox = (inbox_dir or DEFAULT_INBOX_DIR).resolve()
@@ -348,8 +349,8 @@ def import_wechat_folder(
 
     settings = load_settings(PROJECT_ROOT)
     sources = load_sources(PROJECT_ROOT)
-    if source_id not in sources:
-        raise ValueError(f"未知数据源：{source_id}")
+    if not sources.get(source_id, {}).get("enabled"):
+        raise ValueError(f"数据源不可用：{source_id}")
 
     raw_root = resolve_path(settings["paths"]["raw_readonly_dir"], PROJECT_ROOT)
     target_dir = raw_root / sources[source_id]["relative_dir"]
@@ -420,7 +421,7 @@ def import_wechat_folder(
     _save_manifest(manifest)
 
     rebalance_stats: dict[str, int] | None = None
-    if imported_files > 0:
+    if rebalance and imported_files > 0:
         rebalance_stats = run_rebalance(mock_models=mock_models)
 
     return {
@@ -498,11 +499,6 @@ def import_wechat_chat_export_root(
     settings = load_settings(PROJECT_ROOT)
     sources = load_sources(PROJECT_ROOT)
     raw_root = resolve_path(settings["paths"]["raw_readonly_dir"], PROJECT_ROOT)
-    wechat_dir = raw_root / sources["wechat"]["relative_dir"]
-    group_dir = raw_root / sources["qa_group"]["relative_dir"]
-    wechat_dir.mkdir(parents=True, exist_ok=True)
-    group_dir.mkdir(parents=True, exist_ok=True)
-
     manifest = _load_manifest()
     imported_map: dict[str, Any] = manifest.setdefault("files", {})
 
@@ -546,7 +542,11 @@ def import_wechat_chat_export_root(
             continue
 
         target_sid = "qa_group" if is_group else "wechat"
-        target_dir = group_dir if is_group else wechat_dir
+        if not sources.get(target_sid, {}).get("enabled"):
+            skipped += 1
+            continue
+        target_dir = raw_root / sources[target_sid]["relative_dir"]
+        target_dir.mkdir(parents=True, exist_ok=True)
         safe_stem = re.sub(r"[^A-Za-z0-9_\u4e00-\u9fff-]+", "_", chat_name)[:32] or "chat"
         # 用稳定的会话唯一标识命名，确保日后增量重导时原地覆写更新、不产生新旧重复文件
         stable_id_src = str(item.get("username") or item.get("folder") or chat_name)
