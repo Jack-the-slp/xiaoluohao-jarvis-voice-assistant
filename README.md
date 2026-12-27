@@ -1,4 +1,4 @@
-# 小螺号-贾维斯-本地化知识库语音助手（v2.0.20 开源框架版）
+# 小螺号-贾维斯-本地化知识库语音助手（v2.0.21 开源框架版）
 
 ![小螺号-贾维斯 Banner](docs/images/hero-banner.png)
 
@@ -82,7 +82,7 @@
 flowchart LR
     U["用户（麦克风 / 文字 / 窗口）"] --> G["实时语音网关<br/>(sounddevice + Gemini Live)"]
     U --> W["Web GUI<br/>(Starlette + 原生 Canvas/JS)"]
-    G --> R["双轨抗回声录音器<br/>(单调时间轴 + -26dB 压制)"]
+    G --> R["双轨抗回声录音器<br/>(单调时间轴 + -40dB 压制)"]
     W --> O["多通道调度引擎<br/>(Gemini / OpenRouter / Ollama)"]
     G --> O
     O --> K["本地混合检索引擎<br/>(FTS5 + LanceDB + 重排)"]
@@ -94,9 +94,9 @@ flowchart LR
 | --- | --- |
 | **后端与前端栈** | Python 3.11/3.12 · Starlette + Uvicorn (ASGI) · WebSocket 全双工推送 · 单文件零构建原生 HTML/CSS/Canvas/JS（支持浅/深色主题、三栏 `pointer` 拖拽与 `localStorage` 记忆） |
 | **实时语音网关** | 输入采样率 `16 kHz` mono PCM16（块大小 `1024` 帧 / `64ms`，`latency="high"` 防溢出）；输出采样率 `24 kHz` mono PCM16（块大小 `1440` 帧 / `60ms`）；**`300ms` 抗网络抖动初始预缓冲 + 句中欠载 `550ms` 内无缝续播 + `4ms` 边缘淡入淡出**；云端原生语义断句 + **声学耦合自适应外放防自回声打断**（`0.70s` 外放尾音门控、起声 `0.40s` 保护、`4` 帧连击防单帧误断、`2` 帧 `preroll` 防回声回灌、耳机模式 `0.014` 轻声秒断）+ **`8s` 响应看门狗 / `2.0s` 丢弃保护自动释放 / `25s` 检索超时兜底** |
-| **本地混合检索引擎** | SQLite FTS5（预限流 CTE + `64MB` 缓存 + 中英双语扩展）+ LanceDB 列式向量库（零常驻内存）+ 多源 `ThreadPoolExecutor` 并行召回；可选 GPU 模式支持 `google/embeddinggemma-2`（`bfloat16`，`256d` MRL 截断）+ `BAAI/bge-reranker-v2.5-gemma2-lightweight`（`Q4` 量化重排） |
+| **本地混合检索引擎** | SQLite FTS5（预限流 CTE + `64MB` 缓存 + 中英双语扩展）+ LanceDB 列式向量库（零常驻内存）+ 多源 `ThreadPoolExecutor` 并行召回；可选 GPU 模式支持 `google/embeddinggemma-2`（`bfloat16`，`256d` MRL 截断）+ `BAAI/bge-reranker-v2.5-gemma2-lightweight`（`Q4` 量化重排、微批推理 `batch_size=4, max_length=512` 与 CUDA OOM 自动释放降级保护） |
 | **资料切块档位** | 精准档（聊天/字幕/转写）：`200–500` 字，`overlap 50`；紧凑档（书籍/长文/笔记）：`1000–1400` 字，`overlap 100`；热上下文分层：近 `2` 天热数据直预热 + `2–30` 天温数据短路径召回 |
-| **1080P 双轨抗回声录课** | 视频：`getDisplayMedia`（`1920×1080` @ `30–60fps`，`8Mbps` VP9，`audio: false` 杜绝重复系统音）；音频：后端双轨直采 + **单调游标重建**（消除突发回调重叠爆音）+ **外放 `-26 dB` 串音压制**（`+260ms` 延迟余振）+ USB 麦温和均衡（`1.0–2.8x`）；封装：`H.264 (CRF 18, yuv420p) + 48kHz mono 192kbps AAC MP4` |
+| **1080P 双轨抗回声录课** | 视频：`getDisplayMedia`（`1920×1080` @ `30–60fps`，`8Mbps` VP9，`audio: false` 杜绝重复系统音）；音频：后端双轨直采 + **单调游标重建**（消除突发回调重叠爆音）+ **先压制后均衡的外放 `-40 dB` 深压制**（`+600ms` 滑动峰值包络）+ 纯人声帧 USB 麦均衡（`1.0–2.6x`）；封装：`H.264 (CRF 18, yuv420p) + 48kHz mono 192kbps AAC MP4` |
 | **多模型通道** | Google Gemini（Live + 文本） · OpenRouter（多模型聚合） · 本机 Magpie 网关 · 任意 OpenAI 兼容接口（**Ollama** `127.0.0.1:11434/v1` / **LM Studio** `127.0.0.1:1234/v1`） |
 | **长期记忆与隐私安全** | 本地 Markdown 记忆档案（自动去重 + 尾部永不截断 + 跨重连对话衔接）；出境前正则自动脱敏（手机号 / 身份证号 / 银行卡号）；自动拦截 `sk-` / `AIza` / 密码 / 验证码等敏感信息写入记忆 |
 | **默认本地端口** | `http://127.0.0.1:8765`（仅绑定本机回环地址，不对外网暴露） |

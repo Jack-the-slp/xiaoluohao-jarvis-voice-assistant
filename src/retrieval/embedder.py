@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import hashlib
 import math
 from typing import Sequence
@@ -32,25 +33,44 @@ class LocalEmbedder:
         if not mock_mode and not lazy_load:
             self._load_real_model()
 
+    def _release_cuda(self) -> None:
+        self._model = None
+        gc.collect()
+        try:
+            import torch
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except ImportError:
+            pass
+
     def _ensure_model(self) -> None:
         if not self.mock_mode and self._model is None:
             self._load_real_model()
 
     def _load_real_model(self) -> None:
-        import torch
-        from sentence_transformers import SentenceTransformer
+        try:
+            import torch
+            from sentence_transformers import SentenceTransformer
 
-        use_device = self.device if (self.device == "cuda" and torch.cuda.is_available()) else "cpu"
-        # RTX 3050 (Ampere) 原生支持 bfloat16；严禁使用 float16
-        dtype = torch.bfloat16 if (use_device == "cuda" and torch.cuda.is_bf16_supported()) else torch.float32
-        config_kwargs = {"vision_config": None, "audio_config": None} if self.text_only else {}
+            use_device = self.device if (self.device == "cuda" and torch.cuda.is_available()) else "cpu"
+            # RTX 3050 (Ampere) 原生支持 bfloat16；严禁使用 float16
+            dtype = torch.bfloat16 if (use_device == "cuda" and torch.cuda.is_bf16_supported()) else torch.float32
+            config_kwargs = {"vision_config": None, "audio_config": None} if self.text_only else {}
 
-        self._model = SentenceTransformer(
-            self.model_id,
-            device=use_device,
-            model_kwargs={"torch_dtype": dtype},
-            config_kwargs=config_kwargs,
-        )
+            self._model = SentenceTransformer(
+                self.model_id,
+                device=use_device,
+                model_kwargs={"torch_dtype": dtype},
+                config_kwargs=config_kwargs,
+            )
+        except Exception as exc:
+            err_l = str(exc).lower()
+            if "cuda" in err_l or "out of memory" in err_l or "oom" in err_l:
+                print(f"[Embedder Warning] CUDA 显存不足，自动降级轻量向量：{exc}")
+                self._release_cuda()
+                self.mock_mode = True
+                return
+            raise
 
     def _mock_encode(self, texts: Sequence[str]) -> np.ndarray:
         """无 GPU/离线单元测试使用的确定性字符 N-gram 哈希向量（256 维单位向量）。"""
@@ -72,40 +92,63 @@ class LocalEmbedder:
         if self.mock_mode:
             return self._mock_encode(texts)
         self._ensure_model()
+        if self.mock_mode or self._model is None:
+            return self._mock_encode(texts)
 
-        if titles:
-            formatted = [f"title: {t} | text: {doc}" for t, doc in zip(titles, texts)]
-            emb = self._model.encode(
-                formatted,
-                truncate_dim=self.truncate_dim,
-                normalize_embeddings=True,
-                convert_to_numpy=True,
-            )
-        else:
-            emb = self._model.encode(
-                list(texts),
-                prompt_name="Document",
-                truncate_dim=self.truncate_dim,
-                normalize_embeddings=True,
-                convert_to_numpy=True,
-            )
-        arr = np.asarray(emb, dtype=np.float32)
-        if np.isnan(arr).any():
-            raise RuntimeError("检测到 NaN 向量，请检查模型精度是否为 bfloat16/float32（严禁 float16）。")
-        return arr
+        try:
+            if titles:
+                formatted = [f"title: {t} | text: {doc}" for t, doc in zip(titles, texts)]
+                emb = self._model.encode(
+                    formatted,
+                    truncate_dim=self.truncate_dim,
+                    normalize_embeddings=True,
+                    convert_to_numpy=True,
+                )
+            else:
+                emb = self._model.encode(
+                    list(texts),
+                    prompt_name="Document",
+                    truncate_dim=self.truncate_dim,
+                    normalize_embeddings=True,
+                    convert_to_numpy=True,
+                )
+            arr = np.asarray(emb, dtype=np.float32)
+            if np.isnan(arr).any():
+                raise RuntimeError("检测到 NaN 向量，请检查模型精度是否为 bfloat16/float32（严禁 float16）。")
+            return arr
+        except Exception as exc:
+            err_l = str(exc).lower()
+            if "cuda" in err_l or "out of memory" in err_l or "oom" in err_l:
+                print(f"[Embedder Warning] 文档向量化 CUDA 显存不足，自动降级：{exc}")
+                self._release_cuda()
+                self.mock_mode = True
+                return self._mock_encode(texts)
+            raise
 
     def encode_query(self, query: str) -> np.ndarray:
+        q_trunc = (query or "")[:1000]
         if self.mock_mode:
-            return self._mock_encode([query])[0]
+            return self._mock_encode([q_trunc])[0]
         self._ensure_model()
-        emb = self._model.encode(
-            query,
-            prompt_name="SearchQuery",
-            truncate_dim=self.truncate_dim,
-            normalize_embeddings=True,
-            convert_to_numpy=True,
-        )
-        arr = np.asarray(emb, dtype=np.float32)
-        if np.isnan(arr).any():
-            raise RuntimeError("查询向量出现 NaN，请检查模型精度配置。")
-        return arr
+        if self.mock_mode or self._model is None:
+            return self._mock_encode([q_trunc])[0]
+        try:
+            emb = self._model.encode(
+                q_trunc,
+                prompt_name="SearchQuery",
+                truncate_dim=self.truncate_dim,
+                normalize_embeddings=True,
+                convert_to_numpy=True,
+            )
+            arr = np.asarray(emb, dtype=np.float32)
+            if np.isnan(arr).any():
+                raise RuntimeError("查询向量出现 NaN，请检查模型精度配置。")
+            return arr
+        except Exception as exc:
+            err_l = str(exc).lower()
+            if "cuda" in err_l or "out of memory" in err_l or "oom" in err_l:
+                print(f"[Embedder Warning] 查询向量化 CUDA 显存不足，自动降级：{exc}")
+                self._release_cuda()
+                self.mock_mode = True
+                return self._mock_encode([q_trunc])[0]
+            raise

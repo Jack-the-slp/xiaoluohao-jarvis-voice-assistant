@@ -301,44 +301,43 @@ class RecordingAudioTap:
             return None, stats
 
         hop = max(1, int(round(sr * 0.02)))  # 20ms
+        dilated: np.ndarray | None = None
 
-        # 对麦克风做温和音量均衡（补偿 USB 麦克风偏小声，限制在 1.0~2.8x 避免底噪放大）
-        if has_mic:
-            m_rms_pre = _frame_rms(mic, hop)
-            voiced = m_rms_pre[m_rms_pre > 0.008]
-            if voiced.size >= 3:
-                top_cut = float(np.percentile(voiced, 70))
-                active_rms = float(np.mean(voiced[voiced >= top_cut]))
-                if active_rms > 1e-4:
-                    makeup = float(np.clip(0.11 / active_rms, 1.0, 2.8))
-                    mic = mic * makeup
-                    stats["mic_makeup_gain"] = round(makeup, 2)
-
-        # 外放模式抗回声压制：小贾发声期间（+260ms 房间余振）大幅压低麦克风串音，保留大声打断
+        # 外放模式抗回声压制（先压制原始 mic 回声，再基于纯净人声段做增益，彻底消除延迟回音）
         if has_mic and has_assistant and not headset_mode:
             a_rms = _frame_rms(asst, hop)
-            m_rms = _frame_rms(mic, hop)
+            m_rms_raw = _frame_rms(mic, hop)
             n_frames = a_rms.size
-            active = a_rms > 0.012
+            active = a_rms > 0.008
             dilated = active.copy()
-            tail_hops = 13  # +260ms 覆盖 WASAPI high-latency 播放延迟与房间混响尾巴
+            # 1 帧前瞻（20ms）防起音泄露
+            if n_frames > 1:
+                dilated[:-1] |= active[1:]
+            tail_hops = 30  # +600ms 覆盖 WASAPI high-latency 播放缓冲与室内混响尾巴
             for shift in range(1, tail_hops + 1):
-                dilated[shift:] |= active[:-shift]
+                if shift < n_frames:
+                    dilated[shift:] |= active[:-shift]
+
+            # 滑动窗口峰值包络 a_env[k] = 过去 600ms 内外放声最大 RMS，精准对齐延迟到达麦克风的回声
+            a_env = np.zeros(n_frames, dtype=np.float32)
+            for k in range(n_frames):
+                lo = max(0, k - tail_hops)
+                a_env[k] = float(np.max(a_rms[lo : k + 1]))
 
             target_gain = np.ones(n_frames, dtype=np.float32)
             for k in range(n_frames):
                 if dilated[k]:
-                    # 用户明显大声插话时放行，否则判定为外放回声压至 -26 dB
-                    if m_rms[k] > max(0.065, a_rms[k] * 0.95):
+                    # 仅在原始麦克风信号显著超过延迟外放包络时（真实大声插话）才放行，否则深压至 -40 dB
+                    if m_rms_raw[k] > max(0.085, a_env[k] * 1.15):
                         target_gain[k] = 0.85
                     else:
-                        target_gain[k] = 0.05
+                        target_gain[k] = 0.01
 
             smooth_gain = np.ones(n_frames, dtype=np.float32)
             g = 1.0
             for k in range(n_frames):
                 tgt = float(target_gain[k])
-                alpha = 0.65 if tgt < g else 0.16
+                alpha = 0.85 if tgt < g else 0.14
                 g = g + alpha * (tgt - g)
                 smooth_gain[k] = g
 
@@ -349,6 +348,21 @@ class RecordingAudioTap:
             stats["echo_ducking"] = True
         else:
             stats["echo_ducking"] = False
+
+        # 仅基于非压制段的纯净用户人声计算温和增益（1.0~2.6x），避免放大任何残余回声
+        if has_mic:
+            m_rms_post = _frame_rms(mic, hop)
+            if dilated is not None and dilated.size == m_rms_post.size:
+                voiced = m_rms_post[(~dilated) & (m_rms_post > 0.008)]
+            else:
+                voiced = m_rms_post[m_rms_post > 0.008]
+            if voiced.size >= 3:
+                top_cut = float(np.percentile(voiced, 70))
+                active_rms = float(np.mean(voiced[voiced >= top_cut]))
+                if active_rms > 1e-4:
+                    makeup = float(np.clip(0.11 / active_rms, 1.0, 2.6))
+                    mic = mic * makeup
+                    stats["mic_makeup_gain"] = round(makeup, 2)
 
         mixed = asst + mic
         peak = float(np.max(np.abs(mixed))) if mixed.size else 0.0
